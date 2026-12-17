@@ -1,0 +1,27 @@
+# Local-only historical records and host-specific observations
+/ENVIRONMENT_AUDIT_REPORT.md
+/FOUNDATION_REPORT.md
+/CAPABILITY_VERIFICATION.md
+
+# Local credentials, settings and agent state
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+.aws/
+.codex/
+.claude/
+.gemini/
+.antigravity/
+.vscode/
+.idea/
+.mcp.json
+
+# Generated files and caches
+node_modules/
+.cache/
+*.log
+Thumbs.db
+.DS_Store
