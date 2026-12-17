@@ -7,7 +7,7 @@ import {
   DemoActor,
 } from '../api/types';
 
-export type OutboxItemStatus = 'pending' | 'syncing' | 'synced' | 'conflict' | 'failed';
+export type OutboxItemStatus = 'pending' | 'syncing' | 'synced' | 'conflict' | 'rejected' | 'failed';
 
 export interface OutboxRecord {
   clientEventId: string;
@@ -79,6 +79,7 @@ export interface FlushSummary {
   synced: number;
   review: number;
   conflicts: number;
+  rejected: number;
   failed: number;
 }
 
@@ -171,7 +172,7 @@ export class IndexedDbOutbox {
 
     const current = await this.get(clientEventId);
     if (!current) return undefined;
-    if (current.status === 'synced' || current.status === 'conflict') {
+    if (current.status === 'synced' || current.status === 'conflict' || current.status === 'rejected') {
       return current;
     }
 
@@ -192,11 +193,20 @@ export class IndexedDbOutbox {
         response = await api.postAttendanceEvent(syncingRecord.actor, syncingRecord.payload);
       } catch (err) {
         const isConflict = err instanceof ApiClientError && err.status === 409;
-        const message = err instanceof Error ? err.message : 'فشلت المزامنة';
+        const isRejected = err instanceof ApiClientError && err.status === 400;
+        const rawMessage = err instanceof Error ? err.message : 'فشلت المزامنة';
+        const message = isRejected
+          ? `تم رفض الحدث نهائياً من الخادم (HTTP 400): ${rawMessage}`
+          : rawMessage;
         const code = err instanceof ApiClientError ? err.code : 'UNKNOWN_ERROR';
+        const nextStatus: OutboxItemStatus = isConflict
+          ? 'conflict'
+          : isRejected
+            ? 'rejected'
+            : 'failed';
         const failedRecord: OutboxRecord = {
           ...syncingRecord,
-          status: isConflict ? 'conflict' : 'failed',
+          status: nextStatus,
           updatedAt: new Date().toISOString(),
           lastError: message,
           lastErrorCode: code,
@@ -239,6 +249,7 @@ export class IndexedDbOutbox {
       synced: 0,
       review: 0,
       conflicts: 0,
+      rejected: 0,
       failed: 0,
     };
 
@@ -253,6 +264,8 @@ export class IndexedDbOutbox {
         }
       } else if (result.status === 'conflict') {
         summary.conflicts += 1;
+      } else if (result.status === 'rejected') {
+        summary.rejected += 1;
       } else if (result.status === 'failed') {
         summary.failed += 1;
       }

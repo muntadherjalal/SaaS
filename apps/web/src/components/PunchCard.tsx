@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AttendanceKind,
   AttendanceSource,
   AttendanceVerification,
   EmployeeSummary,
+  expectedVerificationForSource,
+  isCompatibleVerification,
 } from '../api/types';
 
 export interface PunchSubmission {
@@ -28,12 +30,22 @@ export function PunchCard({
   busy = false,
   onSubmitPunch,
 }: PunchCardProps) {
+  const source: AttendanceSource = mode === 'kiosk' ? 'KIOSK' : 'PHONE';
+  const requiredVerification = expectedVerificationForSource(source);
+  const defaultDemoCode = requiredVerification === 'DEMO_PIN' ? '0000' : 'DEMO-QR';
+
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>(
     fixedEmployeeId ?? employees[0]?.id ?? 'employee-1',
   );
-  const [verification, setVerification] = useState<AttendanceVerification>('DEMO_PIN');
-  const [demoCode, setDemoCode] = useState<string>('0000');
+  const [verification, setVerification] = useState<AttendanceVerification>(requiredVerification);
+  const [demoCode, setDemoCode] = useState<string>(defaultDemoCode);
   const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setVerification(requiredVerification);
+    setDemoCode(defaultDemoCode);
+    setFormError(null);
+  }, [requiredVerification, defaultDemoCode, fixedEmployeeId]);
 
   const effectiveEmployeeId =
     mode === 'employee'
@@ -42,12 +54,14 @@ export function PunchCard({
         ? selectedEmployeeId
         : (employees[0]?.id ?? 'employee-1');
 
-  const source: AttendanceSource = mode === 'kiosk' ? 'KIOSK' : 'PHONE';
-
   async function handlePunch(kind: AttendanceKind) {
     setFormError(null);
     if (!demoCode.trim()) {
       setFormError('يرجى إدخال رمز تجريبي غير فارغ (للعرض التجريبي فقط).');
+      return;
+    }
+    if (!isCompatibleVerification(source, verification)) {
+      setFormError('طريقة التحقق غير متوافقة مع مصدر التسجيل.');
       return;
     }
     await onSubmitPunch({
@@ -112,8 +126,11 @@ export function PunchCard({
             onChange={(e) => setVerification(e.target.value as AttendanceVerification)}
             disabled={busy}
           >
-            <option value="DEMO_PIN">رمز PIN تجريبي (DEMO_PIN)</option>
-            <option value="DEMO_QR">رمز QR تجريبي (DEMO_QR)</option>
+            {source === 'KIOSK' ? (
+              <option value="DEMO_PIN">رمز PIN تجريبي (DEMO_PIN)</option>
+            ) : (
+              <option value="DEMO_QR">رمز QR تجريبي (DEMO_QR)</option>
+            )}
           </select>
         </div>
 

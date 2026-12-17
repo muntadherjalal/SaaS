@@ -14,6 +14,7 @@ const STATUS_LABEL: Record<OutboxRecord['status'], string> = {
   syncing: 'جاري الإرسال',
   synced: 'متزامن',
   conflict: 'تعارض (409)',
+  rejected: 'مرفوض (400)',
   failed: 'فشل الإرسال',
 };
 
@@ -86,7 +87,7 @@ export function OutboxPanel({
                       className={`pill ${
                         item.status === 'synced'
                           ? 'ok'
-                          : item.status === 'conflict' || item.status === 'failed'
+                          : item.status === 'conflict' || item.status === 'rejected' || item.status === 'failed'
                             ? 'err'
                             : 'warn'
                       }`}

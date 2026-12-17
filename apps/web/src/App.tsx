@@ -8,6 +8,7 @@ import {
   DawamApi,
   DemoActor,
   PayrollPreview,
+  isCompatibleVerification,
 } from './api/types';
 import { AttendanceTable } from './components/AttendanceTable';
 import { OutboxPanel } from './components/OutboxPanel';
@@ -157,7 +158,7 @@ export function App({
       await refreshOutbox();
       if (summary.attempted > 0) {
         setStatusNotice(
-          `نتيجة المزامنة: ${summary.synced} متزامن (${summary.review} للمراجعة)، ${summary.conflicts} تعارض، ${summary.failed} فشل.`,
+          `نتيجة المزامنة: ${summary.synced} متزامن (${summary.review} للمراجعة)، ${summary.conflicts} تعارض، ${summary.rejected} مرفوض، ${summary.failed} فشل.`,
         );
       }
       if (summary.synced > 0) {
@@ -194,6 +195,10 @@ export function App({
 
   async function handleSubmitPunch(submission: PunchSubmission) {
     setStatusNotice(null);
+    if (!isCompatibleVerification(submission.source, submission.verification)) {
+      setStatusNotice('تم رفض الإرسال محلياً: طريقة التحقق غير متوافقة مع مصدر التسجيل.');
+      return;
+    }
     const record = await outbox.enqueue(actor, {
       employeeId: submission.employeeId,
       kind: submission.kind,
@@ -223,6 +228,10 @@ export function App({
         }
       } else if (sent?.status === 'conflict') {
         setStatusNotice('تعارض (409): معرف الحدث مستخدم بحمولة مختلفة.');
+      } else if (sent?.status === 'rejected') {
+        setStatusNotice(
+          sent.lastError ?? 'تم رفض الحدث نهائياً من الخادم (HTTP 400) ولن تتم إعادة محاولته.',
+        );
       } else if (sent?.status === 'failed') {
         setStatusNotice(
           `بقي الحدث في صندوق المزامنة المحلي: ${sent.lastError ?? 'تعذر الإرسال للخادم'}.`,

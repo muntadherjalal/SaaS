@@ -18,7 +18,7 @@ describe('IndexedDbOutbox', () => {
       kind: 'IN',
       occurredAt: '2026-12-18T07:00:00.000Z',
       source: 'PHONE',
-      verification: 'DEMO_PIN',
+      verification: 'DEMO_QR',
     });
 
     // Simulate reload with a fresh instance pointing at the same IndexedDB database.
@@ -67,7 +67,7 @@ describe('IndexedDbOutbox', () => {
       kind: 'IN',
       occurredAt: '2026-12-18T07:00:00.000Z',
       source: 'PHONE',
-      verification: 'DEMO_PIN',
+      verification: 'DEMO_QR',
     });
 
     const conflictApi: DawamApi = {
@@ -87,5 +87,55 @@ describe('IndexedDbOutbox', () => {
 
     const flushAgain = await outbox.flushPending(conflictApi, { includeFailed: true });
     expect(flushAgain.attempted).toBe(0);
+  });
+
+  it('classifies HTTP 400 as terminal rejection, preserves immutable payload/id with Arabic error, and does not retry', async () => {
+    const dbName = uniqueDbName('rejected-400');
+    const outbox = new IndexedDbOutbox(dbName);
+    const originalInput = {
+      employeeId: 'employee-1',
+      kind: 'IN' as const,
+      occurredAt: '2026-12-18T07:00:00.000Z',
+      source: 'PHONE' as const,
+      verification: 'DEMO_PIN' as const,
+    };
+    const record = await outbox.enqueue('employee-1', originalInput);
+
+    const postMock = vi.fn().mockRejectedValue(
+      new ApiClientError('PHONE requires DEMO_QR verification', {
+        status: 400,
+        code: 'INVALID_VERIFICATION_PAIRING',
+      }),
+    );
+    const badRequestApi: DawamApi = {
+      kind: 'api',
+      health: vi.fn(),
+      bootstrap: vi.fn(),
+      listAttendance: vi.fn(),
+      payrollPreview: vi.fn(),
+      postAttendanceEvent: postMock,
+    };
+
+    const result = await outbox.sendItem(record.clientEventId, badRequestApi);
+    expect(result?.status).toBe('rejected');
+    expect(result?.clientEventId).toBe(record.clientEventId);
+    expect(result?.payload).toEqual({ ...originalInput, clientEventId: record.clientEventId });
+    expect(result?.lastErrorCode).toBe('INVALID_VERIFICATION_PAIRING');
+    expect(result?.lastError).toMatch(/تم رفض الحدث نهائياً من الخادم \(HTTP 400\)/);
+    expect(postMock).toHaveBeenCalledTimes(1);
+
+    // Neither flushPending(includeFailed: true) nor direct sendItem retries a rejected record.
+    const flushSummary = await outbox.flushPending(badRequestApi, { includeFailed: true });
+    expect(flushSummary.attempted).toBe(0);
+    expect(flushSummary.rejected).toBe(0);
+
+    const secondSend = await outbox.sendItem(record.clientEventId, badRequestApi);
+    expect(secondSend?.status).toBe('rejected');
+    expect(postMock).toHaveBeenCalledTimes(1);
+
+    // Record remains preserved in IndexedDB (no silent deletion or mutation).
+    const stored = await outbox.get(record.clientEventId);
+    expect(stored?.status).toBe('rejected');
+    expect(stored?.payload).toEqual({ ...originalInput, clientEventId: record.clientEventId });
   });
 });

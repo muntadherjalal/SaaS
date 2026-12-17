@@ -10,6 +10,7 @@ import {
   EmployeeSummary,
   HealthResponse,
   PayrollPreview,
+  isCompatibleVerification,
 } from './types';
 
 const SYNTHETIC_BRANCH = {
@@ -58,7 +59,7 @@ const SEEDED_EVENTS: AttendanceEvent[] = [
     kind: 'IN',
     occurredAt: '2026-12-17T06:00:00.000Z',
     source: 'PHONE',
-    verification: 'DEMO_PIN',
+    verification: 'DEMO_QR',
     status: 'ACCEPTED',
     receivedAt: '2026-12-17T06:00:05.000Z',
   },
@@ -69,7 +70,7 @@ const SEEDED_EVENTS: AttendanceEvent[] = [
     kind: 'OUT',
     occurredAt: '2026-12-17T14:00:00.000Z',
     source: 'PHONE',
-    verification: 'DEMO_PIN',
+    verification: 'DEMO_QR',
     status: 'ACCEPTED',
     receivedAt: '2026-12-17T14:00:04.000Z',
   },
@@ -80,7 +81,7 @@ const SEEDED_EVENTS: AttendanceEvent[] = [
     kind: 'IN',
     occurredAt: '2026-12-17T06:15:00.000Z',
     source: 'KIOSK',
-    verification: 'DEMO_QR',
+    verification: 'DEMO_PIN',
     status: 'ACCEPTED',
     receivedAt: '2026-12-17T06:15:02.000Z',
   },
@@ -124,6 +125,12 @@ export class FixtureDawamApi implements DawamApi {
       throw new ApiClientError('حساب الكشك يقبل مصدر KIOSK فقط', {
         status: 400,
         code: 'INVALID_SOURCE_FOR_ACTOR',
+      });
+    }
+    if (!isCompatibleVerification(input.source, input.verification)) {
+      throw new ApiClientError('طريقة التحقق غير متوافقة مع مصدر التسجيل', {
+        status: 400,
+        code: 'INVALID_VERIFICATION_PAIRING',
       });
     }
     if (!Number.isFinite(Date.parse(input.occurredAt))) {

@@ -103,3 +103,14 @@ export interface DawamApi {
 export function isDemoActor(value: unknown): value is DemoActor {
   return typeof value === 'string' && (DEMO_ACTORS as readonly string[]).includes(value);
 }
+
+export function expectedVerificationForSource(source: AttendanceSource): AttendanceVerification {
+  return source === 'KIOSK' ? 'DEMO_PIN' : 'DEMO_QR';
+}
+
+export function isCompatibleVerification(
+  source: AttendanceSource,
+  verification: AttendanceVerification,
+): boolean {
+  return expectedVerificationForSource(source) === verification;
+}
