@@ -1,0 +1,105 @@
+/**
+ * Types for Shared API contract v0 (prototype only), V1-000.
+ * Synthetic demo data only. These types mirror the contract in TASK_PACKET.md.
+ */
+
+export const DEMO_ACTORS = ['admin', 'accountant', 'employee-1', 'employee-2', 'kiosk'] as const;
+export type DemoActor = (typeof DEMO_ACTORS)[number];
+
+export type Role = 'admin' | 'accountant' | 'employee' | 'kiosk';
+
+export type AttendanceKind = 'IN' | 'OUT';
+export type AttendanceSource = 'KIOSK' | 'PHONE';
+export type AttendanceVerification = 'DEMO_PIN' | 'DEMO_QR';
+export type AttendanceStatus = 'ACCEPTED' | 'REVIEW';
+
+export interface HealthResponse {
+  status: 'ok';
+}
+
+export interface BootstrapActor {
+  id: string;
+  role: Role;
+  companyId: string;
+  employeeId?: string;
+}
+
+export interface Branch {
+  id: string;
+  name: string;
+}
+
+export interface EmployeeSummary {
+  id: string;
+  displayName: string;
+  companyId: string;
+  branchId: string;
+}
+
+export interface BootstrapResponse {
+  actor: BootstrapActor;
+  branch: Branch;
+  employees: EmployeeSummary[];
+}
+
+/** Request body for POST /api/v1/attendance/events. */
+export interface AttendanceEventInput {
+  clientEventId: string;
+  employeeId: string;
+  kind: AttendanceKind;
+  /** ISO 8601 UTC timestamp. */
+  occurredAt: string;
+  source: AttendanceSource;
+  verification: AttendanceVerification;
+}
+
+export interface AttendanceEvent extends AttendanceEventInput {
+  id: string;
+  /** ACCEPTED means accepted into the prototype record, not verified real presence. */
+  status: AttendanceStatus;
+  /** ISO 8601 UTC timestamp. */
+  receivedAt: string;
+}
+
+export interface AttendanceListResponse {
+  events: AttendanceEvent[];
+}
+
+export type PayrollPolicy = 'monthly' | 'hourly';
+
+export interface PayrollPreview {
+  employeeId: string;
+  /** YYYY-MM */
+  month: string;
+  currency: 'IQD';
+  policy: PayrollPolicy;
+  /** Integer whole IQD, synthetic. */
+  baseAmount: number;
+  /** Integer whole IQD, synthetic. */
+  adjustmentsAmount: number;
+  /** Integer whole IQD, synthetic. */
+  totalAmount: number;
+  workedMinutes: number;
+  warnings: string[];
+}
+
+export interface ApiErrorBody {
+  error: {
+    code: string;
+    message: string;
+  };
+}
+
+/** The operations the UI needs. Implemented by the real HTTP client and the labeled fixture client. */
+export interface DawamApi {
+  readonly kind: 'api' | 'fixture';
+  health(): Promise<HealthResponse>;
+  bootstrap(actor: DemoActor): Promise<BootstrapResponse>;
+  postAttendanceEvent(actor: DemoActor, input: AttendanceEventInput): Promise<AttendanceEvent>;
+  listAttendance(actor: DemoActor): Promise<AttendanceListResponse>;
+  payrollPreview(actor: DemoActor, employeeId: string, month: string): Promise<PayrollPreview>;
+}
+
+export function isDemoActor(value: unknown): value is DemoActor {
+  return typeof value === 'string' && (DEMO_ACTORS as readonly string[]).includes(value);
+}
