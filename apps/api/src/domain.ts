@@ -56,6 +56,10 @@ export function recordEvent(
   latestAccepted: AttendanceEvent | undefined,
   receivedAt: Date,
 ): AttendanceEvent {
+  const expectedVerification = input.source === 'KIOSK' ? 'DEMO_PIN' : 'DEMO_QR';
+  if (input.verification !== expectedVerification) {
+    throw new ApiError(400, 'INVALID_REQUEST', 'The verification method does not match the attendance source.');
+  }
   const nextKind = latestAccepted?.kind === 'IN' ? 'OUT' : 'IN';
   const inOrder = !latestAccepted || Date.parse(input.occurredAt) > Date.parse(latestAccepted.occurredAt);
   return {

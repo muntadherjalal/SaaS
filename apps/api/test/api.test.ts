@@ -86,7 +86,7 @@ test('capture, reads, and payroll enforce tenant, employee, branch, role, and so
   const self = await capture(app, 'employee-1', punch());
   assert.equal(self.statusCode, 200);
   assert.notEqual(self.json().id, otherEvent.id);
-  assert.equal((await capture(app, 'kiosk', punch({ employeeId: 'employee-2', clientEventId: 'kiosk-1', source: 'KIOSK' }))).statusCode, 200);
+  assert.equal((await capture(app, 'kiosk', punch({ employeeId: 'employee-2', clientEventId: 'kiosk-1', source: 'KIOSK', verification: 'DEMO_PIN' }))).statusCode, 200);
   assert.equal((await read(app, 'kiosk', '/attendance')).statusCode, 403);
   assert.equal((await read(app, 'accountant', '/attendance')).json().events.length, 2);
   assert.deepEqual((await read(app, 'employee-1', '/attendance')).json(), { events: [self.json()] });
@@ -97,6 +97,19 @@ test('capture, reads, and payroll enforce tenant, employee, branch, role, and so
   }
   assert.equal((await read(app, 'employee-1', preview + 'employee-2')).statusCode, 403);
   assert.equal((await read(app, 'kiosk', preview + 'employee-1')).statusCode, 403);
+});
+
+test('capture rejects mismatched source and verification without recording an event', async (t) => {
+  const app = createApp(new MemoryRepository());
+  t.after(() => app.close());
+
+  const phone = await capture(app, 'employee-1', punch({ verification: 'DEMO_PIN' }));
+  const kiosk = await capture(app, 'kiosk', punch({ source: 'KIOSK', verification: 'DEMO_QR' }));
+  for (const response of [phone, kiosk]) {
+    assert.equal(response.statusCode, 400);
+    assert.equal(response.json().error.code, 'INVALID_REQUEST');
+  }
+  assert.deepEqual((await read(app, 'admin', '/attendance')).json(), { events: [] });
 });
 
 test('identical retries return the original event and changed payloads conflict', async (t) => {
