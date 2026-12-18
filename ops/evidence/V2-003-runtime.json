@@ -2,15 +2,17 @@
   "schema": 1,
   "task": "V2-003",
   "testedSha": "f10100db2147843d7d5c9f1a5936267292056860",
-  "createdAt": "2026-12-18T21:11:38.701Z",
+  "createdAt": "2026-12-18T21:14:01.747Z",
   "playwright": "1.66.1",
   "checks": {
     "preflight": "pass",
-    "launch": "fail",
+    "playwright_dependency": "pass",
+    "postgres_readonly_connection": "fail",
     "postflight": "pass"
   },
-  "toolsSha": "75356e33611f7b5c40b4c0ad248c7b80fcd52801",
+  "toolsSha": "3e34bdc55c18576403df3bef189f872f07e04904",
+  "databaseDiagnostic": "permission_denied",
   "status": "runtime_failed",
-  "blocker": "launch",
-  "completedAt": "2026-12-18T21:11:46.684Z"
+  "blocker": "postgres_readonly_connection",
+  "completedAt": "2026-12-18T21:14:09.147Z"
 }
