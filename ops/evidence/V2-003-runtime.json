@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "task": "V2-003",
+  "testedSha": "f10100db2147843d7d5c9f1a5936267292056860",
+  "createdAt": "2026-12-18T21:11:38.701Z",
+  "playwright": "1.66.1",
+  "checks": {
+    "preflight": "pass",
+    "launch": "fail",
+    "postflight": "pass"
+  },
+  "toolsSha": "75356e33611f7b5c40b4c0ad248c7b80fcd52801",
+  "status": "runtime_failed",
+  "blocker": "launch",
+  "completedAt": "2026-12-18T21:11:46.684Z"
+}
