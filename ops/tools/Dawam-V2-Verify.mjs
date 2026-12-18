@@ -8,6 +8,7 @@ const SHA = 'f10100db2147843d7d5c9f1a5936267292056860';
 const BRANCH = 'ops/evidence-v2';
 const REMOTE = 'https://github.com/muntadherjalal/SaaS.git';
 const RECEIPT = 'ops/evidence/V2-003.json';
+const PRIOR_RECEIPT_SHA = '44999354452bb683ed78a1420a8ebd276d2b8b85';
 const cleanEnv = { ...process.env };
 delete cleanEnv.DAWAM_TEST_DATABASE_URL;
 delete cleanEnv.DATABASE_URL;
@@ -55,7 +56,14 @@ if (process.argv.includes('--self-test')) {
   assert(!validateUrl('postgresql://dawam_app:synthetic@127.0.0.1:5432/dawam_demo_auth'));
   assert(!validateUrl('postgresql://dawam_app:synthetic@remote.invalid:5432/dawam_demo_test_abc1'));
   assert(!validateUrl('postgresql://dawam_app:synthetic@127.0.0.1:5432/dawam_demo_test_ab?ssl=true'));
-  console.log('13/13 self-checks passed'); process.exit(0);
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(),'Dawam-Tap-Test-'));
+  try {
+    fs.writeFileSync(path.join(fixtureDir,'example.test.ts'),"import { test } from 'node:test'; test('synthetic', () => {});");
+    const fixture = run(process.execPath,['--disable-warning=ExperimentalWarning','--experimental-strip-types','--test','--test-reporter=tap','example.test.ts'],fixtureDir);
+    assert.equal(fixture.code,0);
+    assert(valid(tap(fixture.out),1));
+  } finally { fs.rmSync(fixtureDir,{recursive:true,force:true}); }
+  console.log('15/15 self-checks passed'); process.exit(0);
 }
 const root = path.resolve('E:/SaaS-v2-integration');
 const git = (cwd, ...args) => run('git',args,cwd);
@@ -76,9 +84,9 @@ function preflight() {
   const remote = get(root,'remote','get-url','origin');
   if (remote !== REMOTE && remote !== REMOTE.replace(/\.git$/,'')) throw new Error('unexpected_remote');
 }
-function execute(name, cwd, args, env=cleanEnv, countParser=null, expected=0) {
+function execute(name, cwd, args, env=cleanEnv, countParser=null, expected=0, directNode=false) {
   console.log('Running '+name+'...');
-  const r = run(process.execPath,[npmCli,...args],cwd,env);
+  const r = run(process.execPath,directNode?args:[npmCli,...args],cwd,env);
   let result = { exitCode:r.code, status:r.code===0 && !r.error?'pass':'fail' };
   if (countParser) {
     try { result.counts = countParser(r.out); }
@@ -97,12 +105,38 @@ function dependencies(part, packageName) {
   }
   return execute(part+'_dependencies',dir,['ci','--ignore-scripts','--no-audit','--no-fund','--prefer-offline']);
 }
+const resumeApi=process.argv.includes('--resume-api');
+const clone=path.join(temp,'evidence-repo');
+function cloneEvidence() {
+  strict(run('git',['clone','--quiet','--single-branch','--branch',BRANCH,'--no-tags',REMOTE,clone],temp),'evidence_clone_failed');
+  if (get(clone,'branch','--show-current')!==BRANCH || get(clone,'remote','get-url','origin')!==REMOTE) throw new Error('wrong_evidence_target');
+  if (get(clone,'status','--porcelain')) throw new Error('evidence_repo_dirty');
+}
+function runApiTests(api) {
+  return execute('api_tests',api,['--disable-warning=ExperimentalWarning','--experimental-strip-types','--test','--test-reporter=tap','test/*.test.ts'],{...cleanEnv,DAWAM_TEST_DATABASE_URL:testUrl},tap,23,true);
+}
 let preflightPassed=false;
 try {
   preflight(); preflightPassed=true; report.checks.preflight={status:'pass'};
   const api=path.join(root,'apps','api'), web=path.join(root,'apps','web');
+  if (resumeApi) {
+    cloneEvidence();
+    if (get(clone,'rev-parse','HEAD')!==PRIOR_RECEIPT_SHA) throw new Error('prior_evidence_changed');
+    const prior=JSON.parse(fs.readFileSync(path.join(clone,RECEIPT),'utf8'));
+    const keep=['api_dependencies','api_typecheck','api_build','web_dependencies','web_tests','web_typecheck','web_build'];
+    if (prior.task!=='V2-003'||prior.testedSha!==SHA||prior.runtime!=='not_run'||
+        prior.checks.preflight?.status!=='pass'||prior.checks.postflight?.status!=='pass'||
+        prior.checks.api_tests?.exitCode!==0||prior.checks.api_tests?.counts?.total!==null||
+        !['api_typecheck','api_build','web_tests','web_typecheck','web_build'].every(x=>prior.checks[x]?.status==='pass')||
+        !valid(prior.checks.web_tests.counts,31)) throw new Error('prior_receipt_not_eligible');
+    for (const key of keep) report.checks[key]=prior.checks[key];
+    report.previousReceiptCommit=PRIOR_RECEIPT_SHA;
+    report.reusedChecks=keep;
+    console.log('Reusing verified prior receipt checks.');
+    runApiTests(api);
+  } else {
   if (dependencies('api','typescript')) {
-    execute('api_tests',api,['test'],{...cleanEnv,DAWAM_TEST_DATABASE_URL:testUrl},tap,23);
+    runApiTests(api);
     execute('api_typecheck',api,['run','typecheck']);
     execute('api_build',api,['run','build']);
   }
@@ -111,6 +145,7 @@ try {
     execute('web_tests',web,['test','--','--reporter=json','--outputFile='+json],cleanEnv,()=>vitest(JSON.parse(fs.readFileSync(json,'utf8'))),31);
     execute('web_typecheck',web,['run','typecheck']);
     execute('web_build',web,['run','build']);
+  }
   }
   if (get(root,'rev-parse','HEAD')!==SHA || get(root,'status','--porcelain','--untracked-files=all')) throw new Error('worktree_changed_after_checks');
   report.checks.postflight={status:'pass'};
@@ -127,10 +162,7 @@ if (!preflightPassed || !report.checks.postflight) {
   process.exitCode=1;
 } else {
   try {
-    const clone=path.join(temp,'evidence-repo');
-    strict(run('git',['clone','--quiet','--single-branch','--branch',BRANCH,'--no-tags',REMOTE,clone],temp),'evidence_clone_failed');
-    if (get(clone,'branch','--show-current')!==BRANCH || get(clone,'remote','get-url','origin')!==REMOTE) throw new Error('wrong_evidence_target');
-    if (get(clone,'status','--porcelain')) throw new Error('evidence_repo_dirty');
+    if (!resumeApi) cloneEvidence();
     const base=get(clone,'rev-parse','HEAD');
     const remoteBefore=get(clone,'ls-remote','--heads','origin','refs/heads/'+BRANCH);
     if (remoteBefore.split(/\s+/)[0]!==base) throw new Error('evidence_branch_changed');
