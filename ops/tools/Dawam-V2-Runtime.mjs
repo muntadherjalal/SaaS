@@ -160,19 +160,47 @@ try{
     assert.ok(await free(3002)&&await free(5174));
     publish=true;
   });
-  await check('launch',async()=>{
+  let chromium;
+  await check('playwright_dependency',async()=>{
     const require=createRequire('E:/Dawam-Automation-Runtime/package.json');
     assert.equal(require('playwright/package.json').version,PW);
-    const {chromium}=require('playwright');
-    api=await startApi();
+    ({chromium}=require('playwright'));
+  });
+  await check('postgres_readonly_connection',async()=>{
+    const require=createRequire(path.join(apiDir,'package.json'));
+    const {Pool}=require('pg');
+    const pool=new Pool({connectionString:db,connectionTimeoutMillis:4000,max:1});
+    try {
+      const result=await pool.query('SELECT current_database() AS db, current_user AS username');
+      assert.equal(result.rows[0].db,'dawam_demo_auth');assert.equal(result.rows[0].username,'dawam_app');
+      await pool.query('SELECT a.username, s.token_digest FROM dawam_demo.auth_accounts a CROSS JOIN dawam_demo.auth_sessions s LIMIT 0');
+    } catch(e) {
+      const allowed={'28P01':'password_authentication_failed','28000':'authorization_failed','3D000':'database_missing','42P01':'migration_schema_missing','42501':'permission_denied','ECONNREFUSED':'connection_refused','ETIMEDOUT':'connection_timeout'};
+      report.databaseDiagnostic=allowed[e?.code]??'connection_or_schema_check_failed';
+      throw Error('database_check');
+    } finally {await pool.end();}
+  });
+  await check('api_start',async()=>{api=await startApi();});
+  await check('web_start',async()=>{
     const web=launch(webDir,['node_modules/vite/bin/vite.js','preview','--host','127.0.0.1','--port','5174','--strictPort']);
     await waitHealth(WEB,web);
+  });
+  await check('browser_start',async()=>{
+    report.browserAttempts={};
     for(const channel of ['msedge','chrome']){
-      try{browser=await chromium.launch({channel,headless:true,env});report.browser=channel;break;}catch{}
+      try{browser=await chromium.launch({channel,headless:true,env,timeout:20000});report.browser=channel;report.browserAttempts[channel]='pass';break;}
+      catch(e){
+        const m=String(e?.message??'');
+        report.browserAttempts[channel]=/executable doesn't exist|not found|distribution.*not found/i.test(m)?'browser_not_found':/timeout/i.test(m)?'timeout':'launch_failed';
+      }
     }
     assert.ok(browser);
+  });
+  await check('browser_initial_page',async()=>{
     context=await browser.newContext();page=await context.newPage();page.setDefaultTimeout(20000);
     await page.goto(WEB);await page.locator('#login-username').waitFor();await request('auth/me',401);
+  });
+  await check('service_worker_ready',async()=>{
     await page.waitForFunction(()=>Boolean(navigator.serviceWorker.controller));
     await page.reload();await page.locator('#login-username').waitFor();
   });
