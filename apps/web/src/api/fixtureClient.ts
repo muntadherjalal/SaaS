@@ -111,10 +111,15 @@ export class FixtureDawamApi implements DawamApi {
     return this.sessionGeneration;
   }
 
-  advanceSessionGeneration(): number {
+  advanceSessionGeneration(
+    options: { preserveCsrf?: 'none' | 'logout' | 'active' } = {},
+  ): number {
+    const mode = options.preserveCsrf ?? 'none';
     this.sessionGeneration += 1;
-    this.currentActor = null;
-    this.currentCsrf = null;
+    if (mode === 'none') {
+      this.currentActor = null;
+      this.currentCsrf = null;
+    }
     return this.sessionGeneration;
   }
 

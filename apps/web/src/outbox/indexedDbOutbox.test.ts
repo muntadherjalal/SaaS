@@ -361,10 +361,10 @@ describe('IndexedDbOutbox (V2 Principal-Scoped)', () => {
 
     let checks = 0;
     const res = await outbox.sendItem(rec.clientEventId, api, SCOPE_EMP1, {
-      // Allow initial checks, then return false right before postAttendanceEvent dispatch
+      // Allow initial check, then return false right after atomic claim before postAttendanceEvent
       shouldContinue: () => {
         checks += 1;
-        return checks < 3;
+        return checks < 2;
       },
     });
 
@@ -374,5 +374,79 @@ describe('IndexedDbOutbox (V2 Principal-Scoped)', () => {
     const stored = await outbox.get(rec.clientEventId, SCOPE_EMP1);
     expect(stored?.status).toBe('pending');
     expect(stored?.attempts).toBe(0);
+  });
+
+  it('prevents stale sendItem finalization from overwriting a newer terminal state written by another tab', async () => {
+    const dbName = uniqueDbName('guarded-finalize');
+    const outboxTabA = new IndexedDbOutbox(dbName);
+    const outboxTabB = new IndexedDbOutbox(dbName);
+    const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+
+    const rec = await outboxTabA.enqueue(SCOPE_EMP1, {
+      clientEventId: 'race-cid-1',
+      employeeId: 'employee-1',
+      kind: 'IN',
+      occurredAt: '2026-12-18T07:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+
+    // Tab A starts sending and blocks in postAttendanceEvent
+    let rejectTabA!: (err: Error) => void;
+    const slowFailingApi: DawamApi = {
+      kind: 'api',
+      health: vi.fn(),
+      login: vi.fn(),
+      me: vi.fn(),
+      logout: vi.fn(),
+      bootstrap: vi.fn(),
+      listAttendance: vi.fn(),
+      payrollPreview: vi.fn(),
+      postAttendanceEvent: vi.fn().mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectTabA = reject;
+          }),
+      ),
+    };
+
+    const tabAPromise = outboxTabA.sendItem(rec.clientEventId, slowFailingApi, SCOPE_EMP1, {
+      claimTtlMs: 1000,
+      nowMs,
+    });
+
+    // Wait until Tab A has atomically claimed the record as syncing
+    await vi.waitFor(async () => {
+      const current = await outboxTabB.get(rec.clientEventId, SCOPE_EMP1);
+      expect(current?.status).toBe('syncing');
+      expect(current?.claimId).toBeTruthy();
+    });
+
+    // While Tab A's claim is still active (nowMs + 500 < claimExpiresAt), Tab B must NOT interfere
+    const workingApi = new FixtureDawamApi('employee-1');
+    const tabBSpy = vi.spyOn(workingApi, 'postAttendanceEvent');
+    const premature = await outboxTabB.sendItem(rec.clientEventId, workingApi, SCOPE_EMP1, {
+      claimTtlMs: 1000,
+      nowMs: nowMs + 500,
+    });
+    expect(premature.record?.status).toBe('syncing');
+    expect(tabBSpy).not.toHaveBeenCalled();
+
+    // After Tab A's claim expires (nowMs + 2000), Tab B reclaims and finalizes as synced
+    const tabBResult = await outboxTabB.sendItem(rec.clientEventId, workingApi, SCOPE_EMP1, {
+      claimTtlMs: 1000,
+      nowMs: nowMs + 2000,
+    });
+    expect(tabBResult.record?.status).toBe('synced');
+    expect(tabBSpy).toHaveBeenCalledTimes(1);
+
+    // Now Tab A's stale request fails with 500 -> guarded finalization MUST NOT overwrite 'synced'!
+    rejectTabA(new ApiClientError('Late 500', { status: 500, code: 'INTERNAL_ERROR' }));
+    const tabAResult = await tabAPromise;
+    expect(tabAResult.record?.status).toBe('synced');
+
+    const finalStored = await outboxTabB.get(rec.clientEventId, SCOPE_EMP1);
+    expect(finalStored?.status).toBe('synced');
+    expect(finalStored?.claimId).toBeUndefined();
   });
 });

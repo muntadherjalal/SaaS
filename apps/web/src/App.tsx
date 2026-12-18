@@ -67,14 +67,14 @@ function setPendingLogoutMarker(): boolean {
   }
 }
 
-function hasPendingLogoutMarker(): boolean {
+function readPendingLogoutMarker(): 'present' | 'absent' | 'error' {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === '1';
+      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === '1' ? 'present' : 'absent';
     }
-    return false;
+    return 'error';
   } catch {
-    return true;
+    return 'error';
   }
 }
 
@@ -107,6 +107,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const [loginError, setLoginError] = useState<LoginErrorState | null>(null);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [offlineLogoutError, setOfflineLogoutError] = useState<string | null>(null);
+  const [logoutLockDurable, setLogoutLockDurable] = useState<boolean>(true);
 
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [events, setEvents] = useState<AttendanceEvent[]>([]);
@@ -141,18 +142,16 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   }, []);
 
   const bumpSessionGeneration = useCallback(
-    (options: { clearApiSession?: boolean } = {}): number => {
+    (options: { preserveCsrf?: 'none' | 'logout' | 'active' } = {}): number => {
       sessionGenRef.current += 1;
-      if (options.clearApiSession !== false) {
-        api.advanceSessionGeneration?.();
-      }
+      api.advanceSessionGeneration?.({ preserveCsrf: options.preserveCsrf ?? 'none' });
       return sessionGenRef.current;
     },
     [api],
   );
 
   const clearSensitiveMemoryState = useCallback(() => {
-    bumpSessionGeneration({ clearApiSession: true });
+    bumpSessionGeneration({ preserveCsrf: 'none' });
     clearUiMemoryState();
   }, [bumpSessionGeneration, clearUiMemoryState]);
 
@@ -302,7 +301,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           meRes.actor.companyId !== actorToVerify.companyId
         ) {
           // Session switched on the server; advance generation, clear old view, and never replay prior user's outbox.
-          const switchedGen = bumpSessionGeneration({ clearApiSession: false });
+          const switchedGen = bumpSessionGeneration({ preserveCsrf: 'active' });
           clearUiMemoryState();
           setSessionActor(meRes.actor);
           await refreshOutbox(verifiedScope, switchedGen);
@@ -362,11 +361,21 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   );
 
   const checkInitialSession = useCallback(async () => {
-    const gen = bumpSessionGeneration({ clearApiSession: false });
+    const gen = bumpSessionGeneration({ preserveCsrf: 'active' });
     clearUiMemoryState();
     setLoginError(null);
 
-    if (hasPendingLogoutMarker()) {
+    const markerState = readPendingLogoutMarker();
+    if (markerState === 'present') {
+      setLogoutLockDurable(true);
+      setAuthStatus('offline_logout_locked');
+      return;
+    }
+    if (markerState === 'error') {
+      setLogoutLockDurable(false);
+      setOfflineLogoutError(
+        'تعذر الوصول إلى التخزين المحلي للتحقق من حالة القفل؛ تم قفل الواجهة في الذاكرة احتياطياً (غير مضمون الاستمرار بعد إعادة التحميل).',
+      );
       setAuthStatus('offline_logout_locked');
       return;
     }
@@ -457,7 +466,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       return;
     }
 
-    const gen = bumpSessionGeneration({ clearApiSession: true });
+    const gen = bumpSessionGeneration({ preserveCsrf: 'none' });
     clearUiMemoryState();
     setAuthBusy(true);
     setLoginError(null);
@@ -521,15 +530,21 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
 
   async function handleLogout() {
     // Persist non-sensitive pending-logout marker BEFORE attempting logout.
-    setPendingLogoutMarker();
-    // Advance React session generation to cancel in-flight ops, while retaining CSRF until logout attempt.
-    const gen = bumpSessionGeneration({ clearApiSession: false });
+    const markerSaved = setPendingLogoutMarker();
+    setLogoutLockDurable(markerSaved);
+    // Synchronize React and HTTP client generations; retain only logout CSRF snapshot.
+    const gen = bumpSessionGeneration({ preserveCsrf: 'logout' });
     clearUiMemoryState();
     setAuthBusy(true);
     setOfflineLogoutError(null);
 
     if (!isOnline) {
       setAuthStatus('offline_logout_locked');
+      if (!markerSaved) {
+        setOfflineLogoutError(
+          'تعذر حفظ علامة القفل في التخزين المحلي؛ القفل الحالي في الذاكرة فقط ولن يستمر بعد إعادة التحميل.',
+        );
+      }
       setAuthBusy(false);
       return;
     }
@@ -537,12 +552,12 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     try {
       await api.logout();
       if (gen !== sessionGenRef.current) return;
-      if (!clearPendingLogoutMarker()) {
+      if (markerSaved && !clearPendingLogoutMarker()) {
         setAuthStatus('offline_logout_locked');
         setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
         return;
       }
-      api.advanceSessionGeneration?.();
+      api.advanceSessionGeneration?.({ preserveCsrf: 'none' });
       setAuthStatus('unauthenticated');
       setLoginError(null);
       setLoginNotice('تم تسجيل الخروج وإلغاء الجلسة على الخادم بنجاح.');
@@ -550,18 +565,23 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       if (gen !== sessionGenRef.current) return;
       // Only HTTP 401 proves the session is already gone on the server; CSRF_INVALID (403) does NOT.
       if (isSessionRevokedError(err)) {
-        if (!clearPendingLogoutMarker()) {
+        if (markerSaved && !clearPendingLogoutMarker()) {
           setAuthStatus('offline_logout_locked');
           setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
           return;
         }
-        api.advanceSessionGeneration?.();
+        api.advanceSessionGeneration?.({ preserveCsrf: 'none' });
         setAuthStatus('unauthenticated');
         setLoginError(null);
         setLoginNotice('تم إنهاء الجلسة المحلية.');
       } else {
         setAuthStatus('offline_logout_locked');
-        setOfflineLogoutError(formatApiError(err));
+        const detail = formatApiError(err);
+        setOfflineLogoutError(
+          markerSaved
+            ? detail
+            : `${detail} — تعذر حفظ علامة القفل في التخزين المحلي (القفل غير مضمون الاستمرار بعد إعادة التحميل).`,
+        );
       }
     } finally {
       if (gen === sessionGenRef.current) {
@@ -711,7 +731,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         meRes.actor.id !== sessionActor.id ||
         meRes.actor.companyId !== sessionActor.companyId
       ) {
-        const switchedGen = bumpSessionGeneration({ clearApiSession: false });
+        const switchedGen = bumpSessionGeneration({ preserveCsrf: 'active' });
         clearUiMemoryState();
         setSessionActor(meRes.actor);
         await refreshOutbox(
@@ -846,10 +866,14 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           <section className="card" role="alert" aria-labelledby="offline-logout-title">
             <div className="card-header">
               <h2 id="offline-logout-title">تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة</h2>
-              <span className="pill err">إلغاء غير مؤكد</span>
+              <span className="pill err">
+                {logoutLockDurable ? 'إلغاء غير مؤكد (قفل محفوظ)' : 'قفل مؤقت في الذاكرة فقط'}
+              </span>
             </div>
             <p>
-              تم مسح البيانات الحساسة ورمز الحماية من الذاكرة المحلية، لكن تعذر تأكيد إلغاء الجلسة على الخادم بسبب عدم توفر الاتصال. يرجى استعادة الاتصال وإكمال تسجيل الخروج أو إعادة المصادقة قبل تنفيذ أي طلبات محمية.
+              {logoutLockDurable
+                ? 'تم مسح البيانات الحساسة ورمز الحماية من الذاكرة المحلية، لكن تعذر تأكيد إلغاء الجلسة على الخادم بسبب عدم توفر الاتصال. يرجى استعادة الاتصال وإكمال تسجيل الخروج أو إعادة المصادقة قبل تنفيذ أي طلبات محمية.'
+                : 'تم مسح البيانات الحساسة من الذاكرة المحلية، لكن تعذر حفظ علامة القفل في التخزين المحلي للمتصفح (لن يستمر القفل تلقائياً بعد إعادة التحميل). يرجى استعادة الاتصال وإكمال تسجيل الخروج.'}
             </p>
             {offlineLogoutError && (
               <div className="alert err">

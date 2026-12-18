@@ -228,4 +228,57 @@ describe('HttpDawamApi (V2 Auth)', () => {
       isSessionRevokedError(new ApiClientError('Bad CSRF', { status: 403, code: 'CSRF_INVALID' })),
     ).toBe(false);
   });
+
+  it('retains only logout CSRF snapshot on preserveCsrf=logout and blocks older responses from replacing active token', async () => {
+    let resolveOlderMe!: (res: Response) => void;
+    const fetchMock = vi
+      .fn()
+      // 1. Initial login sets csrf-active-1
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-active-1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 2. Older in-flight me() started before logout
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveOlderMe = resolve;
+          }),
+      )
+      // 3. logout() succeeds 204
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.login({ username: 'employee-1', password: 'synthetic-test-password-123' });
+    const olderMePromise = api.me();
+
+    // Advance generation for logout: active csrfToken cleared, logoutCsrfToken snapshot retained
+    api.advanceSessionGeneration({ preserveCsrf: 'logout' });
+    expect(api.getCsrfToken()).toBeNull();
+    expect(api.getLogoutCsrfToken()).toBe('csrf-active-1');
+
+    // Older me() resolves with stale token -> must NOT replace active csrfToken
+    resolveOlderMe(
+      new Response(
+        JSON.stringify({
+          actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+          csrfToken: 'csrf-stale-me',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await olderMePromise;
+    expect(api.getCsrfToken()).toBeNull();
+
+    // Logout still sends the retained logout CSRF snapshot and clears it on 204
+    await api.logout();
+    const [, logoutInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(new Headers(logoutInit.headers).get('X-Dawam-CSRF')).toBe('csrf-active-1');
+    expect(api.getLogoutCsrfToken()).toBeNull();
+  });
 });

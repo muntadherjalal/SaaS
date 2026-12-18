@@ -112,7 +112,7 @@ export interface DawamApi {
   listAttendance(): Promise<AttendanceListResponse>;
   payrollPreview(employeeId: string, month: string): Promise<PayrollPreview>;
   clearSession?(): void;
-  advanceSessionGeneration?(): number;
+  advanceSessionGeneration?(options?: { preserveCsrf?: 'none' | 'logout' | 'active' }): number;
   getSessionGeneration?(): number;
 }
 

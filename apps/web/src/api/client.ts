@@ -51,6 +51,7 @@ export class HttpDawamApi implements DawamApi {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private csrfToken: string | null = null;
+  private logoutCsrfToken: string | null = null;
   private sessionGeneration = 0;
 
   constructor(baseUrl: string = '', fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args)) {
@@ -62,18 +63,33 @@ export class HttpDawamApi implements DawamApi {
     return this.csrfToken;
   }
 
+  getLogoutCsrfToken(): string | null {
+    return this.logoutCsrfToken;
+  }
+
   getSessionGeneration(): number {
     return this.sessionGeneration;
   }
 
-  advanceSessionGeneration(): number {
+  advanceSessionGeneration(
+    options: { preserveCsrf?: 'none' | 'logout' | 'active' } = {},
+  ): number {
+    const mode = options.preserveCsrf ?? 'none';
     this.sessionGeneration += 1;
-    this.csrfToken = null;
+    if (mode === 'logout') {
+      this.logoutCsrfToken = this.csrfToken;
+      this.csrfToken = null;
+    } else if (mode === 'active') {
+      this.logoutCsrfToken = null;
+    } else {
+      this.csrfToken = null;
+      this.logoutCsrfToken = null;
+    }
     return this.sessionGeneration;
   }
 
   clearSession(): void {
-    this.advanceSessionGeneration();
+    this.advanceSessionGeneration({ preserveCsrf: 'none' });
   }
 
   private url(path: string): string {
@@ -83,7 +99,7 @@ export class HttpDawamApi implements DawamApi {
   private async request<T>(
     path: string,
     init: RequestInit = {},
-    options: { includeCsrf?: boolean; generation?: number } = {},
+    options: { csrfMode?: 'none' | 'active' | 'logout'; generation?: number } = {},
   ): Promise<T> {
     const requestGen = options.generation ?? this.sessionGeneration;
     const headers = new Headers(init.headers);
@@ -91,8 +107,13 @@ export class HttpDawamApi implements DawamApi {
     if (init.body !== undefined) {
       headers.set('Content-Type', 'application/json');
     }
-    if (options.includeCsrf && this.csrfToken && requestGen === this.sessionGeneration) {
+    if (options.csrfMode === 'active' && this.csrfToken && requestGen === this.sessionGeneration) {
       headers.set('X-Dawam-CSRF', this.csrfToken);
+    } else if (options.csrfMode === 'logout' && requestGen === this.sessionGeneration) {
+      const tokenForLogout = this.logoutCsrfToken ?? this.csrfToken;
+      if (tokenForLogout) {
+        headers.set('X-Dawam-CSRF', tokenForLogout);
+      }
     }
 
     let response: Response;
@@ -139,6 +160,9 @@ export class HttpDawamApi implements DawamApi {
         code,
       });
       if (isAuthFailureError(error) && requestGen === this.sessionGeneration) {
+        if (options.csrfMode === 'logout') {
+          this.logoutCsrfToken = null;
+        }
         this.csrfToken = null;
       }
       throw error;
@@ -163,6 +187,7 @@ export class HttpDawamApi implements DawamApi {
     );
     if (gen === this.sessionGeneration) {
       this.csrfToken = res.csrfToken;
+      this.logoutCsrfToken = null;
     }
     return res;
   }
@@ -176,6 +201,7 @@ export class HttpDawamApi implements DawamApi {
     );
     if (gen === this.sessionGeneration) {
       this.csrfToken = res.csrfToken;
+      this.logoutCsrfToken = null;
     }
     return res;
   }
@@ -185,10 +211,11 @@ export class HttpDawamApi implements DawamApi {
     await this.request<void>(
       '/api/v1/auth/logout',
       { method: 'POST' },
-      { includeCsrf: true, generation: gen },
+      { csrfMode: 'logout', generation: gen },
     );
     if (gen === this.sessionGeneration) {
       this.csrfToken = null;
+      this.logoutCsrfToken = null;
     }
   }
 
@@ -203,7 +230,7 @@ export class HttpDawamApi implements DawamApi {
         method: 'POST',
         body: JSON.stringify(input),
       },
-      { includeCsrf: true },
+      { csrfMode: 'active' },
     );
   }
 

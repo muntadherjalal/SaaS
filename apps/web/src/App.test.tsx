@@ -473,4 +473,49 @@ describe('Dawam V2-002 App', () => {
     expect(screen.queryByText(/الفرع المسرب/)).not.toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
   });
+
+  it('fails closed without claiming durable lock when localStorage setItem/getItem fails', async () => {
+    const api = new FixtureDawamApi('employee-1');
+    const user = userEvent.setup();
+
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+
+    const { unmount } = render(<App injectedApi={api} injectedOutbox={freshOutbox('storage-fail')} />);
+    await screen.findByRole('heading', { name: /سجل حضوري المسجل على الخادم/ });
+
+    // Go offline and logout while localStorage.setItem throws
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
+
+    expect(
+      await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/قفل مؤقت في الذاكرة فقط/)).toBeInTheDocument();
+    expect(screen.getByText(/لن يستمر القفل تلقائياً بعد إعادة التحميل/)).toBeInTheDocument();
+
+    setItemSpy.mockRestore();
+    unmount();
+
+    // Also verify readPendingLogoutMarker error on mount fails closed without calling /me
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Storage blocked', 'SecurityError');
+    });
+    const meSpy = vi.spyOn(api, 'me');
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('storage-read-fail')} />);
+    expect(
+      await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/قفل مؤقت في الذاكرة فقط/)).toBeInTheDocument();
+    expect(meSpy).not.toHaveBeenCalled();
+
+    getItemSpy.mockRestore();
+  });
 });

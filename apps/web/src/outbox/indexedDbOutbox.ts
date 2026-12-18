@@ -24,6 +24,8 @@ export interface OutboxRecord {
   attempts: number;
   createdAt: string;
   updatedAt: string;
+  claimId?: string;
+  claimExpiresAt?: string;
   lastError?: string;
   lastErrorCode?: string;
   serverEventId?: string;
@@ -43,6 +45,10 @@ export function matchesScope(record: OutboxRecord, scope: OutboxScope): boolean 
     record.actorId === scope.actorId &&
     record.apiOrigin === scope.apiOrigin
   );
+}
+
+function isTerminalStatus(status: OutboxItemStatus): boolean {
+  return status === 'synced' || status === 'conflict' || status === 'rejected';
 }
 
 export function createClientEventId(): string {
@@ -109,6 +115,12 @@ export interface SendItemResult {
   cancelled?: boolean;
 }
 
+interface ClaimResult {
+  claimed: boolean;
+  previous?: OutboxRecord;
+  record?: OutboxRecord;
+}
+
 export class IndexedDbOutbox {
   private readonly dbName: string;
   private readonly inFlight = new Set<string>();
@@ -117,12 +129,121 @@ export class IndexedDbOutbox {
     this.dbName = dbName;
   }
 
-  private isStaleSyncing(record: OutboxRecord, syncingStaleMs: number, nowMs: number): boolean {
+  private isClaimExpired(
+    record: OutboxRecord,
+    syncingStaleMs: number,
+    nowMs: number,
+    options?: { ignoreLocalInFlight?: boolean },
+  ): boolean {
     if (record.status !== 'syncing') return false;
-    if (this.inFlight.has(record.clientEventId)) return false;
+    if (!options?.ignoreLocalInFlight && this.inFlight.has(record.clientEventId)) return false;
+    if (record.claimExpiresAt) {
+      const expMs = Date.parse(record.claimExpiresAt);
+      if (Number.isFinite(expMs)) {
+        return nowMs >= expMs;
+      }
+    }
     const updatedMs = Date.parse(record.updatedAt);
     if (!Number.isFinite(updatedMs)) return true;
     return nowMs - updatedMs >= syncingStaleMs;
+  }
+
+  private async claimForSend(
+    clientEventId: string,
+    scope: OutboxScope,
+    claimId: string,
+    claimTtlMs: number,
+    nowMs: number,
+  ): Promise<ClaimResult> {
+    const db = await openOutboxDb(this.dbName);
+    try {
+      return await new Promise<ClaimResult>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const getReq = store.get(clientEventId);
+        let outcome: ClaimResult = { claimed: false };
+
+        getReq.onsuccess = () => {
+          const current = getReq.result as OutboxRecord | undefined;
+          if (!current || !matchesScope(current, scope)) {
+            outcome = { claimed: false };
+            return;
+          }
+          if (isTerminalStatus(current.status)) {
+            outcome = { claimed: false, previous: current, record: current };
+            return;
+          }
+          if (
+            current.status === 'syncing' &&
+            !this.isClaimExpired(current, claimTtlMs, nowMs, { ignoreLocalInFlight: true })
+          ) {
+            // Active claim held by another tab/worker; do not interfere.
+            outcome = { claimed: false, previous: current, record: current };
+            return;
+          }
+
+          const claimedRecord: OutboxRecord = {
+            ...current,
+            status: 'syncing',
+            attempts: current.attempts + 1,
+            updatedAt: new Date(nowMs).toISOString(),
+            claimId,
+            claimExpiresAt: new Date(nowMs + claimTtlMs).toISOString(),
+            lastError: undefined,
+            lastErrorCode: undefined,
+          };
+          store.put(claimedRecord);
+          outcome = { claimed: true, previous: current, record: claimedRecord };
+        };
+
+        tx.oncomplete = () => resolve(outcome);
+        tx.onerror = () => reject(tx.error ?? new Error('فشل حجز الحدث للمزامنة'));
+        tx.onabort = () => reject(tx.error ?? new Error('تم إلغاء حجز الحدث للمزامنة'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  private async finalizeClaimedSend(
+    clientEventId: string,
+    scope: OutboxScope,
+    claimId: string,
+    buildNext: (latest: OutboxRecord) => OutboxRecord,
+  ): Promise<{ applied: boolean; record?: OutboxRecord }> {
+    const db = await openOutboxDb(this.dbName);
+    try {
+      return await new Promise<{ applied: boolean; record?: OutboxRecord }>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const getReq = store.get(clientEventId);
+        let outcome: { applied: boolean; record?: OutboxRecord } = { applied: false };
+
+        getReq.onsuccess = () => {
+          const latest = getReq.result as OutboxRecord | undefined;
+          if (!latest || !matchesScope(latest, scope)) {
+            outcome = { applied: false };
+            return;
+          }
+          // Guard: never overwrite newer terminal states or another claim's ownership.
+          if (isTerminalStatus(latest.status) || latest.claimId !== claimId) {
+            outcome = { applied: false, record: latest };
+            return;
+          }
+          const next = buildNext(latest);
+          delete next.claimId;
+          delete next.claimExpiresAt;
+          store.put(next);
+          outcome = { applied: true, record: next };
+        };
+
+        tx.oncomplete = () => resolve(outcome);
+        tx.onerror = () => reject(tx.error ?? new Error('فشل تحديث حالة الحدث'));
+        tx.onabort = () => reject(tx.error ?? new Error('تم إلغاء تحديث حالة الحدث'));
+      });
+    } finally {
+      db.close();
+    }
   }
 
   async recoverInterruptedSyncing(
@@ -132,25 +253,42 @@ export class IndexedDbOutbox {
     const maxAttempts = options?.maxAttempts ?? MAX_TRANSIENT_ATTEMPTS;
     const syncingStaleMs = options?.syncingStaleMs ?? DEFAULT_SYNCING_STALE_MS;
     const nowMs = options?.nowMs ?? Date.now();
-    const items = await this.list(scope);
-    let recovered = 0;
+    const db = await openOutboxDb(this.dbName);
+    try {
+      return await new Promise<number>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const getAllReq = store.getAll();
+        let recovered = 0;
 
-    for (const item of items) {
-      if (!this.isStaleSyncing(item, syncingStaleMs, nowMs)) continue;
-      const exhausted = item.attempts >= maxAttempts;
-      const updated: OutboxRecord = {
-        ...item,
-        status: exhausted ? 'failed' : 'pending',
-        updatedAt: new Date(nowMs).toISOString(),
-        lastError: exhausted
-          ? 'تجاوز الحدث الحد الأقصى لمحاولات المزامنة بعد انقطاع سابق.'
-          : 'تمت استعادة حدث متوقف أثناء المزامنة وسيُعاد إرساله.',
-      };
-      await this.put(updated);
-      recovered += 1;
+        getAllReq.onsuccess = () => {
+          const items = getAllReq.result as OutboxRecord[];
+          for (const item of items) {
+            if (!matchesScope(item, scope)) continue;
+            if (!this.isClaimExpired(item, syncingStaleMs, nowMs)) continue;
+            const exhausted = item.attempts >= maxAttempts;
+            const updated: OutboxRecord = {
+              ...item,
+              status: exhausted ? 'failed' : 'pending',
+              updatedAt: new Date(nowMs).toISOString(),
+              lastError: exhausted
+                ? 'تجاوز الحدث الحد الأقصى لمحاولات المزامنة بعد انقطاع سابق.'
+                : 'تمت استعادة حدث متوقف أثناء المزامنة وسيُعاد إرساله.',
+            };
+            delete updated.claimId;
+            delete updated.claimExpiresAt;
+            store.put(updated);
+            recovered += 1;
+          }
+        };
+
+        tx.oncomplete = () => resolve(recovered);
+        tx.onerror = () => reject(tx.error ?? new Error('فشلت استعادة السجلات المتوقفة'));
+        tx.onabort = () => reject(tx.error ?? new Error('تم إلغاء استعادة السجلات المتوقفة'));
+      });
+    } finally {
+      db.close();
     }
-
-    return recovered;
   }
 
   async list(scope: OutboxScope): Promise<OutboxRecord[]> {
@@ -238,7 +376,7 @@ export class IndexedDbOutbox {
     clientEventId: string,
     api: DawamApi,
     scope: OutboxScope,
-    options?: { shouldContinue?: () => boolean },
+    options?: { shouldContinue?: () => boolean; claimTtlMs?: number; nowMs?: number },
   ): Promise<SendItemResult> {
     const shouldContinue = options?.shouldContinue;
     if (shouldContinue && !shouldContinue()) {
@@ -249,36 +387,35 @@ export class IndexedDbOutbox {
       return { record: await this.get(clientEventId, scope), authFailure: false };
     }
 
-    const current = await this.get(clientEventId, scope);
-    if (shouldContinue && !shouldContinue()) {
-      return { record: current, authFailure: false, cancelled: true };
-    }
-    if (!current) return { record: undefined, authFailure: false };
-    if (
-      current.status === 'synced' ||
-      current.status === 'conflict' ||
-      current.status === 'rejected' ||
-      current.status === 'syncing'
-    ) {
-      return { record: current, authFailure: false };
-    }
+    const claimId = createClientEventId();
+    const claimTtlMs = options?.claimTtlMs ?? DEFAULT_SYNCING_STALE_MS;
+    const nowMs = options?.nowMs ?? Date.now();
 
     this.inFlight.add(clientEventId);
     try {
-      const syncingRecord: OutboxRecord = {
-        ...current,
-        status: 'syncing',
-        attempts: current.attempts + 1,
-        updatedAt: new Date().toISOString(),
-        lastError: undefined,
-        lastErrorCode: undefined,
-      };
-      await this.put(syncingRecord);
+      const claimResult = await this.claimForSend(
+        clientEventId,
+        scope,
+        claimId,
+        claimTtlMs,
+        nowMs,
+      );
+      if (!claimResult.claimed || !claimResult.record || !claimResult.previous) {
+        return { record: claimResult.record, authFailure: false };
+      }
+
+      const previous = claimResult.previous;
+      const syncingRecord = claimResult.record;
 
       // Re-check active session generation immediately before dispatching the protected mutation.
       if (shouldContinue && !shouldContinue()) {
-        await this.put(current);
-        return { record: current, authFailure: false, cancelled: true };
+        const reverted = await this.finalizeClaimedSend(
+          clientEventId,
+          scope,
+          claimId,
+          () => ({ ...previous }),
+        );
+        return { record: reverted.record, authFailure: false, cancelled: true };
       }
 
       let response: AttendanceEvent;
@@ -287,15 +424,20 @@ export class IndexedDbOutbox {
       } catch (err) {
         if (isAuthFailureError(err)) {
           const authErr = err as ApiClientError;
-          const haltedRecord: OutboxRecord = {
-            ...current,
-            status: 'pending',
-            updatedAt: new Date().toISOString(),
-            lastError: 'تتطلب المزامنة إعادة المصادقة أو التحقق من الجلسة الحالية.',
-            lastErrorCode: authErr.code,
-          };
-          await this.put(haltedRecord);
-          return { record: haltedRecord, authFailure: true };
+          const finalized = await this.finalizeClaimedSend(
+            clientEventId,
+            scope,
+            claimId,
+            (latest) => ({
+              ...latest,
+              status: 'pending',
+              attempts: previous.attempts,
+              updatedAt: new Date().toISOString(),
+              lastError: 'تتطلب المزامنة إعادة المصادقة أو التحقق من الجلسة الحالية.',
+              lastErrorCode: authErr.code,
+            }),
+          );
+          return { record: finalized.record, authFailure: true };
         }
 
         const isConflict = err instanceof ApiClientError && err.status === 409;
@@ -310,29 +452,38 @@ export class IndexedDbOutbox {
           : isRejected
             ? 'rejected'
             : 'failed';
-        const failedRecord: OutboxRecord = {
-          ...syncingRecord,
-          status: nextStatus,
-          updatedAt: new Date().toISOString(),
-          lastError: message,
-          lastErrorCode: code,
-        };
-        await this.put(failedRecord);
-        return { record: failedRecord, authFailure: false };
+
+        const finalized = await this.finalizeClaimedSend(
+          clientEventId,
+          scope,
+          claimId,
+          (latest) => ({
+            ...latest,
+            status: nextStatus,
+            updatedAt: new Date().toISOString(),
+            lastError: message,
+            lastErrorCode: code,
+          }),
+        );
+        return { record: finalized.record, authFailure: false };
       }
 
-      const syncedRecord: OutboxRecord = {
-        ...syncingRecord,
-        status: 'synced',
-        updatedAt: new Date().toISOString(),
-        serverEventId: response.id,
-        serverStatus: response.status,
-        receivedAt: response.receivedAt,
-        lastError: undefined,
-        lastErrorCode: undefined,
-      };
-      await this.put(syncedRecord);
-      return { record: syncedRecord, authFailure: false };
+      const finalized = await this.finalizeClaimedSend(
+        clientEventId,
+        scope,
+        claimId,
+        (latest) => ({
+          ...latest,
+          status: 'synced',
+          updatedAt: new Date().toISOString(),
+          serverEventId: response.id,
+          serverStatus: response.status,
+          receivedAt: response.receivedAt,
+          lastError: undefined,
+          lastErrorCode: undefined,
+        }),
+      );
+      return { record: finalized.record, authFailure: false };
     } finally {
       this.inFlight.delete(clientEventId);
     }
@@ -406,7 +557,7 @@ export class IndexedDbOutbox {
         item.clientEventId,
         api,
         scope,
-        { shouldContinue },
+        { shouldContinue, claimTtlMs: options?.syncingStaleMs, nowMs: options?.nowMs },
       );
       if (cancelled) {
         summary.attempted -= 1;
