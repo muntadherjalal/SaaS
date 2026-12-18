@@ -11,10 +11,10 @@
     "typecheck": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test test/*.test.ts",
     "start": "node dist/main.js",
-    "db:migrate": "node dist/migrate.js"
+    "db:migrate": "node dist/migrate.js",
+    "auth:seed": "node dist/auth-seed.js"
   },
   "dependencies": {
-    "@fastify/cors": "11.4.3",
     "fastify": "5.12.10",
     "pg": "8.23.1"
   },

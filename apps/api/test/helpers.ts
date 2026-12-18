@@ -1,10 +1,51 @@
+import assert from 'node:assert/strict';
 import type { FastifyInstance } from 'fastify';
+import { createApp } from '../src/app.ts';
+import { browserOrigin } from '../src/config.ts';
 import type { EventInput } from '../src/domain.ts';
+import { MemoryRepository } from '../src/repository.ts';
+import { MemoryAuthRepository, testPassword } from './auth-memory.ts';
 
 export const api = '/api/v1';
+export const host = '127.0.0.1:3002';
+export const origin = browserOrigin;
 
-export function headers(actor: string) {
-  return { 'x-dawam-demo-actor': actor };
+export function createTestApp(repository = new MemoryRepository()) {
+  return createApp(repository, new MemoryAuthRepository());
+}
+
+export function attemptLogin(app: FastifyInstance, username: string, password = testPassword, previous?: string) {
+  return app.inject({
+    method: 'POST', url: api + '/auth/login',
+    headers: { host, origin, ...(previous ? { cookie: previous } : {}) }, payload: { username, password },
+  });
+}
+
+export async function signIn(app: FastifyInstance, actor: string, previous?: string) {
+  const response = await attemptLogin(app, actor, testPassword, previous);
+  assert.equal(response.statusCode, 200);
+  const setCookie = response.headers['set-cookie'];
+  assert.equal(typeof setCookie, 'string');
+  const cookie = String(setCookie).split(';', 1)[0]!;
+  const csrf = response.json<{ csrfToken: string }>().csrfToken;
+  return { cookie, csrf };
+}
+
+const sessions = new WeakMap<FastifyInstance, Map<string, ReturnType<typeof signIn>>>();
+
+export async function headers(app: FastifyInstance, actor: string) {
+  let clients = sessions.get(app);
+  if (!clients) {
+    clients = new Map();
+    sessions.set(app, clients);
+  }
+  let login = clients.get(actor);
+  if (!login) {
+    login = signIn(app, actor);
+    clients.set(actor, login);
+  }
+  const session = await login;
+  return { host, origin, cookie: session.cookie, 'x-dawam-csrf': session.csrf };
 }
 
 export function punch(overrides: Partial<EventInput> = {}): EventInput {
@@ -19,10 +60,10 @@ export function punch(overrides: Partial<EventInput> = {}): EventInput {
   };
 }
 
-export function capture(app: FastifyInstance, actor: string, payload: EventInput) {
-  return app.inject({ method: 'POST', url: api + '/attendance/events', headers: headers(actor), payload });
+export async function capture(app: FastifyInstance, actor: string, payload: EventInput) {
+  return app.inject({ method: 'POST', url: api + '/attendance/events', headers: await headers(app, actor), payload });
 }
 
-export function read(app: FastifyInstance, actor: string, path: string) {
-  return app.inject({ url: api + path, headers: headers(actor) });
+export async function read(app: FastifyInstance, actor: string, path: string) {
+  return app.inject({ url: api + path, headers: await headers(app, actor) });
 }

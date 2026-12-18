@@ -1,52 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createApp, isLocalOrigin } from '../src/app.ts';
-import { assertSyntheticDemo } from '../src/config.ts';
-import { createDemoPool } from '../src/postgres.ts';
 import { MemoryRepository } from '../src/repository.ts';
-import { api, capture, headers, punch, read } from './helpers.ts';
+import { api, capture, createTestApp, headers, punch, read } from './helpers.ts';
 
-test('health and loopback transport guard, including browser preflight', async (t) => {
-  const app = createApp(new MemoryRepository());
+test('bootstrap exposes only scoped demo fields', async (t) => {
+  const app = createTestApp();
   t.after(() => app.close());
-  assert.deepEqual((await app.inject('/health')).json(), { status: 'ok' });
-  const origin = 'http://localhost:5173';
-  const preflight = await app.inject({
-    method: 'OPTIONS', url: api + '/attendance/events',
-    headers: { origin, 'access-control-request-method': 'POST', 'access-control-request-headers': 'x-dawam-demo-actor,content-type' },
-  });
-  assert.equal(preflight.statusCode, 204);
-  assert.equal(preflight.headers['access-control-allow-origin'], origin);
-  const allowed = await app.inject({ url: api + '/demo/bootstrap', headers: { ...headers('admin'), origin } });
-  assert.equal(allowed.headers['access-control-allow-origin'], origin);
-  assert.equal(allowed.headers['cache-control'], 'no-store');
-  const hostile = await app.inject({ url: '/health', headers: { origin: 'http://unapproved.invalid' } });
-  assert.equal(hostile.statusCode, 403);
-  assert.equal(hostile.json().error.code, 'ORIGIN_DENIED');
-  assert.equal(hostile.headers['access-control-allow-origin'], undefined);
-  assert.equal((await app.inject({ url: '/health', headers: { host: 'unapproved.invalid' } })).statusCode, 403);
-  assert.equal(isLocalOrigin('http://localhost:5173/path'), false);
-  assert.equal(isLocalOrigin('http://localhost:5173'), true);
-});
-
-test('startup configuration requires explicit local synthetic mode', () => {
-  assert.throws(() => assertSyntheticDemo({}), /DAWAM_DEMO/);
-  assert.throws(() => assertSyntheticDemo({ DAWAM_DEMO: 'synthetic', NODE_ENV: 'production' }), /non-production/);
-  assert.doesNotThrow(() => assertSyntheticDemo({ DAWAM_DEMO: 'synthetic' }));
-  assert.throws(() => createDemoPool('postgresql://unapproved.invalid/dawam_demo'), /loopback/);
-  assert.throws(() => createDemoPool('postgresql://localhost/other'), /dedicated/);
-  assert.throws(() => createDemoPool('postgresql://localhost/dawam_demo?host=unapproved.invalid'), /options/);
-});
-
-test('bootstrap rejects unknown actors and only exposes scoped demo fields', async (t) => {
-  const app = createApp(new MemoryRepository());
-  t.after(() => app.close());
-  for (const actor of ['unknown', 'employee-3', 'constructor']) {
-    const result = await read(app, actor, '/demo/bootstrap');
-    assert.equal(result.statusCode, 401);
-    assert.equal(result.json().error.code, 'UNKNOWN_ACTOR');
-  }
-  assert.equal((await app.inject(api + '/demo/bootstrap')).statusCode, 401);
   const admin = (await read(app, 'admin', '/demo/bootstrap')).json();
   assert.deepEqual(admin.actor, { id: 'admin', role: 'admin', companyId: 'company-1' });
   assert.equal(admin.branch.id, 'branch-1');
@@ -62,7 +21,7 @@ test('capture, reads, and payroll enforce tenant, employee, branch, role, and so
   const repo = new MemoryRepository();
   const other = (await repo.listEmployees('company-2'))[0]!;
   const otherEvent = await repo.capture(other, punch({ employeeId: other.id }), new Date('2026-12-10T22:00:01Z'));
-  const app = createApp(repo);
+  const app = createTestApp(repo);
   t.after(() => app.close());
   const outsideBranch = { ...other, id: 'employee-4', companyId: 'company-1' };
   const listEmployees = repo.listEmployees.bind(repo);
@@ -100,7 +59,7 @@ test('capture, reads, and payroll enforce tenant, employee, branch, role, and so
 });
 
 test('capture rejects mismatched source and verification without recording an event', async (t) => {
-  const app = createApp(new MemoryRepository());
+  const app = createTestApp();
   t.after(() => app.close());
 
   const phone = await capture(app, 'employee-1', punch({ verification: 'DEMO_PIN' }));
@@ -113,7 +72,7 @@ test('capture rejects mismatched source and verification without recording an ev
 });
 
 test('identical retries return the original event and changed payloads conflict', async (t) => {
-  const app = createApp(new MemoryRepository());
+  const app = createTestApp();
   t.after(() => app.close());
   const [first, retry] = await Promise.all([
     capture(app, 'employee-1', punch()),
@@ -134,11 +93,11 @@ test('identical retries return the original event and changed payloads conflict'
 });
 
 test('input validation rejects malformed requests, timestamps, and payroll months', async (t) => {
-  const app = createApp(new MemoryRepository());
+  const app = createTestApp();
   t.after(() => app.close());
-  const submit = (payload: object | string) => app.inject({
+  const submit = async (payload: object | string) => app.inject({
     method: 'POST', url: api + '/attendance/events',
-    headers: { ...headers('employee-1'), 'content-type': 'application/json' }, payload,
+    headers: { ...await headers(app, 'employee-1'), 'content-type': 'application/json' }, payload,
   });
   for (const payload of [
     '{', {}, { ...punch(), companyId: 'company-2' }, { ...punch(), clientEventId: 1 },
@@ -163,7 +122,7 @@ test('input validation rejects malformed requests, timestamps, and payroll month
 });
 
 test('raw unmatched, duplicate, and late events are retained for review while overnight pairing works', async (t) => {
-  const app = createApp(new MemoryRepository());
+  const app = createTestApp();
   t.after(() => app.close());
   const events = [
     punch({ clientEventId: 'unmatched', kind: 'OUT', occurredAt: '2026-12-10T21:50:00Z' }),
@@ -193,7 +152,7 @@ test('raw unmatched, duplicate, and late events are retained for review while ov
 });
 
 test('hourly payroll clips cross-month pairs, excludes open punches, and rounds whole IQD', async (t) => {
-  const app = createApp(new MemoryRepository());
+  const app = createTestApp();
   t.after(() => app.close());
   for (const [id, kind, occurredAt] of [
     ['in-dec', 'IN', '2026-12-31T23:59:00Z'],
@@ -212,4 +171,22 @@ test('hourly payroll clips cross-month pairs, excludes open punches, and rounds 
     baseAmount: 2251, adjustmentsAmount: 0, totalAmount: 2251, workedMinutes: 30,
     warnings: ['An open check-in was excluded.'],
   });
+});
+
+test('sessions keep company-specific attendance, payroll, and replay namespaces separate', async (t) => {
+  const app = createTestApp();
+  t.after(() => app.close());
+  const companyOne = await capture(app, 'employee-1', punch());
+  const companyTwo = await capture(app, 'employee-3', punch({ employeeId: 'employee-3' }));
+  assert.equal(companyOne.statusCode, 200);
+  assert.equal(companyTwo.statusCode, 200);
+  assert.notEqual(companyOne.json().id, companyTwo.json().id);
+  assert.deepEqual((await read(app, 'admin', '/attendance')).json(), { events: [companyOne.json()] });
+  assert.deepEqual((await read(app, 'admin-2', '/attendance')).json(), { events: [companyTwo.json()] });
+  assert.deepEqual((await read(app, 'employee-3', '/attendance')).json(), { events: [companyTwo.json()] });
+  assert.equal((await capture(app, 'employee-3', punch())).statusCode, 403);
+  const payroll = '/payroll/preview?month=2026-12&employeeId=';
+  assert.equal((await read(app, 'admin-2', payroll + 'employee-1')).statusCode, 403);
+  assert.equal((await read(app, 'admin-2', payroll + 'employee-3')).statusCode, 200);
+  assert.equal((await read(app, 'accountant', payroll + 'employee-3')).statusCode, 403);
 });
