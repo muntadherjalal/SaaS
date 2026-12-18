@@ -31,7 +31,7 @@ Baseline: integration/v1-foundation @ 21dc17009ee0f8a56123f8f86a2b927608ec8e36. 
 |---|---|---|---|
 | V2-001 #13 | Codex GPT-6.2 Sol Medium | E:\\SaaS-auth-api, feat/v2-auth-api, apps/api/ | Delivered and owner local acceptance passed: `35aac42ce1650248595924522272f9aa60533d99` |
 | V2-002 #11 | Antigravity Gemini 4 Hydrogen Medium | E:\\SaaS-auth-web, feat/v2-auth-web, apps/web/ | Delivered and owner local acceptance passed: `0d08a16d3b789b40914a703f66a03871be31a0f7` |
-| V2-003 #12 | Coordinator | review exact SHAs and test evidence | Active — owner-approved isolated integration; combined-worktree verification pending |
+| V2-003 #12 | Coordinator | review exact SHAs and test evidence | In review — isolated integration merged; combined-worktree verification pending |
 
 V2-001: implement entire API side of AUTH_CONTRACT.md, preserve existing business contracts. Run relevant tests/build; if no disposable fresh PostgreSQL test URL, do not obtain credentials or install; report skipped. No use of owner's demo DB. Publish using helper for V2-001 only.
 V2-002: implement web side using contract and mock tests; no dependency on backend launch, no duplicate API implementation. Keep prior TASK_PACKET.md unchanged. Publish using helper for V2-002 only.
@@ -46,3 +46,11 @@ Owner explicitly approved documenting Phase 02 results, creating `integration/v2
 - Owner live synthetic browser acceptance on separate approved worktrees: login, online IN/OUT, two offline events automatically synchronized on reconnection (four total accepted, zero pending), normal logout and /me 401, offline logout lock persisted after refresh, online completion and login confirmed by owner, API restart and retained events, employee-2 isolation and admin-2 company scope. Direct cross-company payroll request returned FORBIDDEN. Runtime database dawam_demo_auth; separate loopback ports 3002/5174. Evidence is owner screenshots/reports, not a coordinator rerun. 54 automated tests reported across components.
 - Residual limitations: synthetic PIN/QR, loopback HTTP only, no production assurance; browser storage failure provides explicitly memory-only logout lock; lease expiry may cause bounded replay protected by stable event ID/server idempotency. No additional implementation authorized.
 - Remote preflight verified both approved heads, common baseline and disjoint changed paths; no existing integration/v2-auth commit found. Main and V1 refs match previously approved checkpoints. Integration must preserve both exact commits and verify resulting path sets; repeat test/build and joint runtime checks from integrated worktree before V2-003 final completion. No independent combined-tree test execution yet.
+
+### V2-003 integration checkpoint (remote verified)
+
+- API merge [PR #14](https://github.com/muntadherjalal/SaaS/pull/14): `5af9bd0971bf4621f3a922dc216d423064e411d1`.
+- Web merge [PR #15](https://github.com/muntadherjalal/SaaS/pull/15): `f10100db2147843d7d5c9f1a5936267292056860`, verified remote HEAD of integration/v2-auth.
+- Both approved heads are ancestors (behind_by=0). Comparison from V1 baseline: exactly 30 changed paths, comprising the 19 approved API and 11 approved Web paths. Comparison from API head: only the 11 Web changes; from Web head: only the 19 API changes. No conflict resolution or extra code changes.
+- Post-merge remote checks: main `d67622b60f81ddd1981ed261c7bcfd2a396885f1`, integration/v1-foundation `21dc17009ee0f8a56123f8f86a2b927608ec8e36`, feat/v1-api-core `5afbe5fa39ff0f33a4ddb35bc32290ac5c9c06d9`, feat/v1-pwa-shell `8b856c8dc71ec0c3d44b9e295079235604d1bac8`, and both V2 feature refs unchanged.
+- Next owner action: fetch the integration ref and create a separate Windows worktree, verify exact SHA and clean status; run both component suites/builds in the combined worktree using fresh disposable PostgreSQL test DB, then verify joint runtime only on approved V2 ports and existing isolated runtime DB. Preserve existing worktrees and V1. V2-003 remains In review; no combined-worktree tests or deployment performed by coordinator.
