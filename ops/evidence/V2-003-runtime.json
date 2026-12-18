@@ -2,17 +2,35 @@
   "schema": 1,
   "task": "V2-003",
   "testedSha": "f10100db2147843d7d5c9f1a5936267292056860",
-  "createdAt": "2026-12-18T21:14:01.747Z",
+  "createdAt": "2026-12-18T21:19:33.562Z",
   "playwright": "1.66.1",
   "checks": {
     "preflight": "pass",
     "playwright_dependency": "pass",
-    "postgres_readonly_connection": "fail",
+    "postgres_readonly_connection": "pass",
+    "api_start": "pass",
+    "web_start": "pass",
+    "browser_start": "pass",
+    "browser_initial_page": "pass",
+    "service_worker_ready": "pass",
+    "employee1_login": "pass",
+    "online_punches": "pass",
+    "offline_queue": "pass",
+    "reconnect_no_duplicates": "pass",
+    "explicit_idempotent_replay": "pass",
+    "api_restart_persistence": "pass",
+    "normal_logout": "pass",
+    "employee2_isolation": "pass",
+    "admin2_tenant_isolation": "pass",
+    "offline_logout_lock": "pass",
     "postflight": "pass"
   },
   "toolsSha": "3e34bdc55c18576403df3bef189f872f07e04904",
-  "databaseDiagnostic": "permission_denied",
-  "status": "runtime_failed",
-  "blocker": "postgres_readonly_connection",
-  "completedAt": "2026-12-18T21:14:09.147Z"
+  "browserAttempts": {
+    "msedge": "pass"
+  },
+  "browser": "msedge",
+  "newAccepted": 4,
+  "status": "runtime_passed",
+  "completedAt": "2026-12-18T21:19:50.635Z"
 }
