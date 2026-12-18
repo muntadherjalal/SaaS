@@ -29,10 +29,20 @@ Baseline: integration/v1-foundation @ 21dc17009ee0f8a56123f8f86a2b927608ec8e36. 
 
 | Task | Agent/model | Worktree and allowed files | State |
 |---|---|---|---|
-| V2-001 #13 | Codex GPT-6.2 Sol Medium | E:\\SaaS-auth-api, feat/v2-auth-api, apps/api/ | Assigned |
-| V2-002 #11 | Antigravity Gemini 4 Hydrogen Medium | E:\\SaaS-auth-web, feat/v2-auth-web, apps/web/ | Assigned |
-| V2-003 #12 | Coordinator | review exact SHAs and test evidence | Await both deliveries |
+| V2-001 #13 | Codex GPT-6.2 Sol Medium | E:\\SaaS-auth-api, feat/v2-auth-api, apps/api/ | Delivered and owner local acceptance passed: `35aac42ce1650248595924522272f9aa60533d99` |
+| V2-002 #11 | Antigravity Gemini 4 Hydrogen Medium | E:\\SaaS-auth-web, feat/v2-auth-web, apps/web/ | Delivered and owner local acceptance passed: `0d08a16d3b789b40914a703f66a03871be31a0f7` |
+| V2-003 #12 | Coordinator | review exact SHAs and test evidence | Active — owner-approved isolated integration; combined-worktree verification pending |
 
 V2-001: implement entire API side of AUTH_CONTRACT.md, preserve existing business contracts. Run relevant tests/build; if no disposable fresh PostgreSQL test URL, do not obtain credentials or install; report skipped. No use of owner's demo DB. Publish using helper for V2-001 only.
 V2-002: implement web side using contract and mock tests; no dependency on backend launch, no duplicate API implementation. Keep prior TASK_PACKET.md unchanged. Publish using helper for V2-002 only.
 V2-003: verify both deliveries, validate security risks and run joint local tests before any merge request. No other model assignment this round, no Opus/Neon unless a specific finding merits it. Local owner creates isolated worktrees deterministically; do not read old chats, access secrets or retry failed setup. New app ports 3002/5174; dedicated synthetic DB dawam_demo_auth. Do not touch running V1 environment.
+
+## Phase 02 local acceptance and integration authorization — 2026-12-18
+
+Owner explicitly approved documenting Phase 02 results, creating `integration/v2-auth`, and merging only the two reviewed deliveries into it. No main or V1 modifications, production deployment, database changes, or other scope expansion. Coordinator owns this ops record and the new integration branch. Baseline: `21dc17009ee0f8a56123f8f86a2b927608ec8e36`.
+
+- V2-001: `35aac42ce1650248595924522272f9aa60533d99`; one commit, 19 paths exclusively in apps/api. Independent plan review F01–F06 passed per delivery. Owner ran 23/23 tests (zero failures/skips) against fresh disposable PostgreSQL; API typecheck/build reported passed.
+- V2-002: `0d08a16d3b789b40914a703f66a03871be31a0f7`; three commits, 11 paths exclusively in apps/web; legacy TASK_PACKET.md untouched. Coordinator review W01–W04 addressed logout CSRF ordering, generation guards, persistent pending logout marker, and guarded outbox recovery/claiming. Delivery reports 31/31 tests, typecheck/build and five PWA artifacts passed.
+- Owner live synthetic browser acceptance on separate approved worktrees: login, online IN/OUT, two offline events automatically synchronized on reconnection (four total accepted, zero pending), normal logout and /me 401, offline logout lock persisted after refresh, online completion and login confirmed by owner, API restart and retained events, employee-2 isolation and admin-2 company scope. Direct cross-company payroll request returned FORBIDDEN. Runtime database dawam_demo_auth; separate loopback ports 3002/5174. Evidence is owner screenshots/reports, not a coordinator rerun. 54 automated tests reported across components.
+- Residual limitations: synthetic PIN/QR, loopback HTTP only, no production assurance; browser storage failure provides explicitly memory-only logout lock; lease expiry may cause bounded replay protected by stable event ID/server idempotency. No additional implementation authorized.
+- Remote preflight verified both approved heads, common baseline and disjoint changed paths; no existing integration/v2-auth commit found. Main and V1 refs match previously approved checkpoints. Integration must preserve both exact commits and verify resulting path sets; repeat test/build and joint runtime checks from integrated worktree before V2-003 final completion. No independent combined-tree test execution yet.
