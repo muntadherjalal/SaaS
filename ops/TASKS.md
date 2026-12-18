@@ -23,3 +23,16 @@ Review exact changed commits, scope, test results and contract compatibility; ve
 
 ## Foundation checkpoint (owner evidence)
 API F01 `5afbe5fa39ff0f33a4ddb35bc32290ac5c9c06d9`: 10/10 tests, no skips; web F02 `8b856c8dc71ec0c3d44b9e295079235604d1bac8`: 13/13 tests, three files, typecheck/build pass, five PWA artifacts. Total 23 automated tests. Live PostgreSQL read after restart: two distinct ACCEPTED IN/OUT events for employee-1; no older local-only records in this scoped API response. Online and valid offline replay observed, permanent rejection observed. No merge, no main change, no deployment. Owner approved integration/v1-foundation; merged and pushed by owner via direct Git, verified at 21dc17009ee0f8a56123f8f86a2b927608ec8e36. Main and feature refs unchanged; compare API→integration only 33 web paths, web→integration only 18 API paths; owner local git diff checks passed. No new runtime tests on combined worktree; no deployment. Treat integration commit as the next phase baseline. Do not reassign existing work. New development branch(es) and permissions require owner approval.
+
+## Phase 02 — owner-approved assignments
+Baseline: integration/v1-foundation @ 21dc17009ee0f8a56123f8f86a2b927608ec8e36. No changes to main, integration, former branches, deploy or billing. New contract: AUTH_CONTRACT.md (supersedes V1 transport and actor selection for these tasks). Read only relevant files. Both implementation owners can start in parallel; neither depends on live output from the other.
+
+| Task | Agent/model | Worktree and allowed files | State |
+|---|---|---|---|
+| V2-001 #13 | Codex GPT-6.2 Sol Medium | E:\\SaaS-auth-api, feat/v2-auth-api, apps/api/ | Assigned |
+| V2-002 #11 | Antigravity Gemini 4 Hydrogen Medium | E:\\SaaS-auth-web, feat/v2-auth-web, apps/web/ | Assigned |
+| V2-003 #12 | Coordinator | review exact SHAs and test evidence | Await both deliveries |
+
+V2-001: implement entire API side of AUTH_CONTRACT.md, preserve existing business contracts. Run relevant tests/build; if no disposable fresh PostgreSQL test URL, do not obtain credentials or install; report skipped. No use of owner's demo DB. Publish using helper for V2-001 only.
+V2-002: implement web side using contract and mock tests; no dependency on backend launch, no duplicate API implementation. Keep prior TASK_PACKET.md unchanged. Publish using helper for V2-002 only.
+V2-003: verify both deliveries, validate security risks and run joint local tests before any merge request. No other model assignment this round, no Opus/Neon unless a specific finding merits it. Local owner creates isolated worktrees deterministically; do not read old chats, access secrets or retry failed setup. New app ports 3002/5174; dedicated synthetic DB dawam_demo_auth. Do not touch running V1 environment.
