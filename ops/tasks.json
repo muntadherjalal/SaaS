@@ -12,7 +12,9 @@
     "V1-001": {
       "branch": "feat/v1-api-core",
       "base": "d67622b60f81ddd1981ed261c7bcfd2a396885f1",
-      "allowedPrefixes": ["apps/api/"],
+      "allowedPrefixes": [
+        "apps/api/"
+      ],
       "protectedPaths": [],
       "issue": 7,
       "model": "Codex Sol Light for F01 correction; Medium only if needed"
@@ -20,12 +22,51 @@
     "V1-002": {
       "branch": "feat/v1-pwa-shell",
       "base": "ce73c804bb38a2c889199d4b345568c01961e0ca",
-      "allowedPrefixes": ["apps/web/"],
-      "protectedPaths": ["apps/web/TASK_PACKET.md"],
+      "allowedPrefixes": [
+        "apps/web/"
+      ],
+      "protectedPaths": [
+        "apps/web/TASK_PACKET.md"
+      ],
       "issue": 8,
       "model": "Gemini 4 Hydrogen Medium"
     },
-    "V1-003": {"issue": 9, "delivery": "private Google Doc", "model": "Gemini web, concise QA plan"},
-    "V1-004": {"issue": 10, "delivery": "coordinator review", "model": "deterministic tests first; model review only for findings"}
+    "V1-003": {
+      "issue": 9,
+      "delivery": "private Google Doc",
+      "model": "Gemini web, concise QA plan"
+    },
+    "V1-004": {
+      "issue": 10,
+      "delivery": "coordinator review",
+      "model": "deterministic tests first; model review only for findings"
+    },
+    "V2-001": {
+      "branch": "feat/v2-auth-api",
+      "base": "21dc17009ee0f8a56123f8f86a2b927608ec8e36",
+      "allowedPrefixes": [
+        "apps/api/"
+      ],
+      "protectedPaths": [],
+      "issue": 13,
+      "model": "Codex GPT-6.2 Sol Medium"
+    },
+    "V2-002": {
+      "branch": "feat/v2-auth-web",
+      "base": "21dc17009ee0f8a56123f8f86a2b927608ec8e36",
+      "allowedPrefixes": [
+        "apps/web/"
+      ],
+      "protectedPaths": [
+        "apps/web/TASK_PACKET.md"
+      ],
+      "issue": 11,
+      "model": "Antigravity Gemini 4 Hydrogen Medium"
+    },
+    "V2-003": {
+      "issue": 12,
+      "delivery": "coordinator integration review",
+      "model": "deterministic tests, targeted security review if required"
+    }
   }
 }
