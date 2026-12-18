@@ -3,14 +3,17 @@ import {
   AttendanceEvent,
   AttendanceEventInput,
   AttendanceListResponse,
+  AuthSessionResponse,
   BootstrapActor,
   BootstrapResponse,
   DawamApi,
   DemoActor,
   EmployeeSummary,
   HealthResponse,
+  LoginRequest,
   PayrollPreview,
   isCompatibleVerification,
+  isDemoActor,
 } from './types';
 
 const SYNTHETIC_BRANCH = {
@@ -22,33 +25,33 @@ const SYNTHETIC_EMPLOYEES: EmployeeSummary[] = [
   {
     id: 'employee-1',
     displayName: 'موظف تجريبي ١ (اصطناعي)',
-    companyId: 'company-demo-1',
+    companyId: 'company-1',
     branchId: 'branch-1',
   },
   {
     id: 'employee-2',
     displayName: 'موظف تجريبي ٢ (اصطناعي)',
-    companyId: 'company-demo-1',
+    companyId: 'company-1',
     branchId: 'branch-1',
   },
 ];
 
 const ACTOR_PROFILES: Record<DemoActor, BootstrapActor> = {
-  admin: { id: 'admin', role: 'admin', companyId: 'company-demo-1' },
-  accountant: { id: 'accountant', role: 'accountant', companyId: 'company-demo-1' },
+  admin: { id: 'admin', role: 'admin', companyId: 'company-1' },
+  accountant: { id: 'accountant', role: 'accountant', companyId: 'company-1' },
   'employee-1': {
     id: 'employee-1',
     role: 'employee',
-    companyId: 'company-demo-1',
+    companyId: 'company-1',
     employeeId: 'employee-1',
   },
   'employee-2': {
     id: 'employee-2',
     role: 'employee',
-    companyId: 'company-demo-1',
+    companyId: 'company-1',
     employeeId: 'employee-2',
   },
-  kiosk: { id: 'kiosk', role: 'kiosk', companyId: 'company-demo-1' },
+  kiosk: { id: 'kiosk', role: 'kiosk', companyId: 'company-1' },
 };
 
 const SEEDED_EVENTS: AttendanceEvent[] = [
@@ -88,20 +91,71 @@ const SEEDED_EVENTS: AttendanceEvent[] = [
 ];
 
 /**
- * Clearly labeled synthetic local fixture client for UI testing only.
- * Never used as a silent fallback when a real API call fails.
+ * Test-only synthetic mock implementing the V2 DawamApi contract.
+ * Must NEVER be imported or used as a fallback in production App code.
  */
 export class FixtureDawamApi implements DawamApi {
   readonly kind = 'fixture' as const;
   private events: AttendanceEvent[] = [...SEEDED_EVENTS];
   private seq = 100;
+  private currentActor: BootstrapActor | null;
+  private currentCsrf: string | null;
+
+  constructor(initialActor?: DemoActor) {
+    this.currentActor = initialActor ? { ...ACTOR_PROFILES[initialActor] } : null;
+    this.currentCsrf = initialActor ? `fixture-csrf-${initialActor}` : null;
+  }
+
+  clearSession(): void {
+    this.currentActor = null;
+    this.currentCsrf = null;
+  }
+
+  private requireActor(): BootstrapActor {
+    if (!this.currentActor || !this.currentCsrf) {
+      throw new ApiClientError('المصادقة مطلوبة', {
+        status: 401,
+        code: 'AUTH_REQUIRED',
+      });
+    }
+    return this.currentActor;
+  }
 
   async health(): Promise<HealthResponse> {
     return { status: 'ok' };
   }
 
-  async bootstrap(actor: DemoActor): Promise<BootstrapResponse> {
-    const profile = ACTOR_PROFILES[actor];
+  async login(input: LoginRequest): Promise<AuthSessionResponse> {
+    const username = input.username.trim().toLowerCase();
+    if (!isDemoActor(username) || !input.password || input.password === 'wrong-password') {
+      throw new ApiClientError('اسم المستخدم أو كلمة المرور غير صحيحة', {
+        status: 401,
+        code: 'AUTH_INVALID',
+      });
+    }
+    this.currentActor = { ...ACTOR_PROFILES[username] };
+    this.currentCsrf = `fixture-csrf-${username}-${++this.seq}`;
+    return {
+      actor: { ...this.currentActor },
+      csrfToken: this.currentCsrf,
+    };
+  }
+
+  async me(): Promise<AuthSessionResponse> {
+    const actor = this.requireActor();
+    return {
+      actor: { ...actor },
+      csrfToken: this.currentCsrf!,
+    };
+  }
+
+  async logout(): Promise<void> {
+    this.requireActor();
+    this.clearSession();
+  }
+
+  async bootstrap(): Promise<BootstrapResponse> {
+    const profile = this.requireActor();
     const employees =
       profile.role === 'employee'
         ? SYNTHETIC_EMPLOYEES.filter((e) => e.id === profile.employeeId)
@@ -113,8 +167,8 @@ export class FixtureDawamApi implements DawamApi {
     };
   }
 
-  async postAttendanceEvent(actor: DemoActor, input: AttendanceEventInput): Promise<AttendanceEvent> {
-    const profile = ACTOR_PROFILES[actor];
+  async postAttendanceEvent(input: AttendanceEventInput): Promise<AttendanceEvent> {
+    const profile = this.requireActor();
     if (profile.role === 'employee' && profile.employeeId !== input.employeeId) {
       throw new ApiClientError('لا يمكن للموظف تسجيل حركة لموظف آخر (وضع المحاكاة المحلي)', {
         status: 403,
@@ -177,8 +231,8 @@ export class FixtureDawamApi implements DawamApi {
     return { ...created };
   }
 
-  async listAttendance(actor: DemoActor): Promise<AttendanceListResponse> {
-    const profile = ACTOR_PROFILES[actor];
+  async listAttendance(): Promise<AttendanceListResponse> {
+    const profile = this.requireActor();
     const filtered =
       profile.role === 'employee'
         ? this.events.filter((e) => e.employeeId === profile.employeeId)
@@ -186,14 +240,12 @@ export class FixtureDawamApi implements DawamApi {
           ? []
           : this.events;
     return {
-      events: filtered
-        .slice()
-        .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)),
+      events: filtered.slice().sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)),
     };
   }
 
-  async payrollPreview(actor: DemoActor, employeeId: string, month: string): Promise<PayrollPreview> {
-    const profile = ACTOR_PROFILES[actor];
+  async payrollPreview(employeeId: string, month: string): Promise<PayrollPreview> {
+    const profile = this.requireActor();
     if (profile.role === 'kiosk') {
       throw new ApiClientError('حساب الكشك غير مخول لعرض معاينة الرواتب', {
         status: 403,

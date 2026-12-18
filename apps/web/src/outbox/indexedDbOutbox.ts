@@ -1,17 +1,24 @@
-import { ApiClientError } from '../api/client';
+import { ApiClientError, isAuthFailureError } from '../api/client';
 import {
   AttendanceEvent,
   AttendanceEventInput,
   AttendanceStatus,
   DawamApi,
-  DemoActor,
 } from '../api/types';
 
 export type OutboxItemStatus = 'pending' | 'syncing' | 'synced' | 'conflict' | 'rejected' | 'failed';
 
+export interface OutboxScope {
+  companyId: string;
+  actorId: string;
+  apiOrigin: string;
+}
+
 export interface OutboxRecord {
   clientEventId: string;
-  actor: DemoActor;
+  companyId: string;
+  actorId: string;
+  apiOrigin: string;
   payload: AttendanceEventInput;
   status: OutboxItemStatus;
   attempts: number;
@@ -24,9 +31,18 @@ export interface OutboxRecord {
   receivedAt?: string;
 }
 
-const DEFAULT_DB_NAME = 'dawam_demo_outbox_v1';
+export const DEFAULT_V2_OUTBOX_DB_NAME = 'dawam_outbox_v2';
+export const MAX_TRANSIENT_ATTEMPTS = 5;
 const STORE_NAME = 'outbox_events';
 const DB_VERSION = 1;
+
+export function matchesScope(record: OutboxRecord, scope: OutboxScope): boolean {
+  return (
+    record.companyId === scope.companyId &&
+    record.actorId === scope.actorId &&
+    record.apiOrigin === scope.apiOrigin
+  );
+}
 
 export function createClientEventId(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -48,6 +64,7 @@ function openOutboxDb(dbName: string): Promise<IDBDatabase> {
         const store = db.createObjectStore(STORE_NAME, { keyPath: 'clientEventId' });
         store.createIndex('createdAt', 'createdAt', { unique: false });
         store.createIndex('status', 'status', { unique: false });
+        store.createIndex('principal', ['companyId', 'actorId', 'apiOrigin'], { unique: false });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -81,32 +98,43 @@ export interface FlushSummary {
   conflicts: number;
   rejected: number;
   failed: number;
+  haltedAuth: boolean;
+}
+
+export interface SendItemResult {
+  record?: OutboxRecord;
+  authFailure: boolean;
 }
 
 export class IndexedDbOutbox {
   private readonly dbName: string;
   private readonly inFlight = new Set<string>();
 
-  constructor(dbName: string = DEFAULT_DB_NAME) {
+  constructor(dbName: string = DEFAULT_V2_OUTBOX_DB_NAME) {
     this.dbName = dbName;
   }
 
-  async list(): Promise<OutboxRecord[]> {
+  async list(scope: OutboxScope): Promise<OutboxRecord[]> {
     const db = await openOutboxDb(this.dbName);
     try {
       const items = await runTx<OutboxRecord[]>(db, 'readonly', (store) => store.getAll());
-      return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      return items
+        .filter((item) => matchesScope(item, scope))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     } finally {
       db.close();
     }
   }
 
-  async get(clientEventId: string): Promise<OutboxRecord | undefined> {
+  async get(clientEventId: string, scope?: OutboxScope): Promise<OutboxRecord | undefined> {
     const db = await openOutboxDb(this.dbName);
     try {
-      return await runTx<OutboxRecord | undefined>(db, 'readonly', (store) =>
+      const item = await runTx<OutboxRecord | undefined>(db, 'readonly', (store) =>
         store.get(clientEventId),
       );
+      if (!item) return undefined;
+      if (scope && !matchesScope(item, scope)) return undefined;
+      return item;
     } finally {
       db.close();
     }
@@ -122,14 +150,16 @@ export class IndexedDbOutbox {
   }
 
   async enqueue(
-    actor: DemoActor,
+    scope: OutboxScope,
     input: Omit<AttendanceEventInput, 'clientEventId'> & { clientEventId?: string },
   ): Promise<OutboxRecord> {
     const now = new Date().toISOString();
     const clientEventId = input.clientEventId ?? createClientEventId();
     const record: OutboxRecord = {
       clientEventId,
-      actor,
+      companyId: scope.companyId,
+      actorId: scope.actorId,
+      apiOrigin: scope.apiOrigin,
       payload: {
         ...input,
         clientEventId,
@@ -143,8 +173,8 @@ export class IndexedDbOutbox {
     return record;
   }
 
-  async clearSynced(): Promise<number> {
-    const items = await this.list();
+  async clearSynced(scope: OutboxScope): Promise<number> {
+    const items = await this.list(scope);
     const toDelete = items.filter((i) => i.status === 'synced').map((i) => i.clientEventId);
     if (toDelete.length === 0) return 0;
 
@@ -165,15 +195,19 @@ export class IndexedDbOutbox {
     }
   }
 
-  async sendItem(clientEventId: string, api: DawamApi): Promise<OutboxRecord | undefined> {
+  async sendItem(
+    clientEventId: string,
+    api: DawamApi,
+    scope: OutboxScope,
+  ): Promise<SendItemResult> {
     if (this.inFlight.has(clientEventId)) {
-      return this.get(clientEventId);
+      return { record: await this.get(clientEventId, scope), authFailure: false };
     }
 
-    const current = await this.get(clientEventId);
-    if (!current) return undefined;
+    const current = await this.get(clientEventId, scope);
+    if (!current) return { record: undefined, authFailure: false };
     if (current.status === 'synced' || current.status === 'conflict' || current.status === 'rejected') {
-      return current;
+      return { record: current, authFailure: false };
     }
 
     this.inFlight.add(clientEventId);
@@ -190,8 +224,21 @@ export class IndexedDbOutbox {
 
       let response: AttendanceEvent;
       try {
-        response = await api.postAttendanceEvent(syncingRecord.actor, syncingRecord.payload);
+        response = await api.postAttendanceEvent(syncingRecord.payload);
       } catch (err) {
+        if (isAuthFailureError(err)) {
+          const authErr = err as ApiClientError;
+          const haltedRecord: OutboxRecord = {
+            ...current,
+            status: 'pending',
+            updatedAt: new Date().toISOString(),
+            lastError: 'تتطلب المزامنة إعادة المصادقة أو التحقق من الجلسة الحالية.',
+            lastErrorCode: authErr.code,
+          };
+          await this.put(haltedRecord);
+          return { record: haltedRecord, authFailure: true };
+        }
+
         const isConflict = err instanceof ApiClientError && err.status === 409;
         const isRejected = err instanceof ApiClientError && err.status === 400;
         const rawMessage = err instanceof Error ? err.message : 'فشلت المزامنة';
@@ -212,7 +259,7 @@ export class IndexedDbOutbox {
           lastErrorCode: code,
         };
         await this.put(failedRecord);
-        return failedRecord;
+        return { record: failedRecord, authFailure: false };
       }
 
       const syncedRecord: OutboxRecord = {
@@ -226,21 +273,28 @@ export class IndexedDbOutbox {
         lastErrorCode: undefined,
       };
       await this.put(syncedRecord);
-      return syncedRecord;
+      return { record: syncedRecord, authFailure: false };
     } finally {
       this.inFlight.delete(clientEventId);
     }
   }
 
-  async flushPending(api: DawamApi, options?: { includeFailed?: boolean }): Promise<FlushSummary> {
-    const items = await this.list();
+  async flushPending(
+    api: DawamApi,
+    scope: OutboxScope,
+    options?: { includeFailed?: boolean; maxAttempts?: number },
+  ): Promise<FlushSummary> {
+    const maxAttempts = options?.maxAttempts ?? MAX_TRANSIENT_ATTEMPTS;
+    const items = await this.list(scope);
     // Send oldest first to preserve chronological ordering during replay.
     const candidates = items
       .slice()
       .reverse()
       .filter((item) => {
         if (item.status === 'pending') return true;
-        if (options?.includeFailed && item.status === 'failed') return true;
+        if (options?.includeFailed && item.status === 'failed') {
+          return item.attempts < maxAttempts;
+        }
         return false;
       });
 
@@ -251,11 +305,16 @@ export class IndexedDbOutbox {
       conflicts: 0,
       rejected: 0,
       failed: 0,
+      haltedAuth: false,
     };
 
     for (const item of candidates) {
       summary.attempted += 1;
-      const result = await this.sendItem(item.clientEventId, api);
+      const { record: result, authFailure } = await this.sendItem(item.clientEventId, api, scope);
+      if (authFailure) {
+        summary.haltedAuth = true;
+        break;
+      }
       if (!result) continue;
       if (result.status === 'synced') {
         summary.synced += 1;

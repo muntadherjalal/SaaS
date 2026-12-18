@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import swSource from '../public/sw.js?raw';
 import App from './App';
 import { ApiClientError } from './api/client';
 import { FixtureDawamApi } from './api/fixtureClient';
@@ -9,43 +10,74 @@ import { PunchCard } from './components/PunchCard';
 import { IndexedDbOutbox } from './outbox/indexedDbOutbox';
 
 function freshOutbox(name: string) {
-  return new IndexedDbOutbox(`app_test_${name}_${Date.now()}_${Math.random().toString(16).slice(2)}`);
+  return new IndexedDbOutbox(`app_v2_test_${name}_${Date.now()}_${Math.random().toString(16).slice(2)}`);
 }
 
-describe('Dawam V1-002 App', () => {
+describe('Dawam V2-002 App', () => {
   afterEach(() => {
     Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
-  });
-  it('shows explicit API error state and never silently falls back to fixtures', async () => {
-    const failingApi: DawamApi = {
-      kind: 'api',
-      health: vi.fn(),
-      bootstrap: vi.fn().mockRejectedValue(
-        new ApiClientError('الخادم غير متاح', { status: 0, code: 'NETWORK_ERROR', isNetworkError: true }),
-      ),
-      postAttendanceEvent: vi.fn(),
-      listAttendance: vi.fn(),
-      payrollPreview: vi.fn(),
-    };
-
-    render(<App injectedApi={failingApi} injectedOutbox={freshOutbox('api-fail')} initialMode="api" />);
-
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('فشل الاتصال بالخادم');
-    expect(alert).toHaveTextContent('NETWORK_ERROR');
-    expect(screen.queryByText('الفرع التجريبي الأول')).not.toBeInTheDocument();
+    localStorage.clear();
+    sessionStorage.clear();
   });
 
-  it('enforces kiosk UI scope (no payroll or attendance log) in fixture mode', async () => {
-    const fixture = new FixtureDawamApi();
-    render(
-      <App
-        injectedApi={fixture}
-        injectedOutbox={freshOutbox('kiosk')}
-        initialMode="fixture"
-        initialActor="kiosk"
-      />,
+  it('gates protected views behind /me and renders Arabic RTL login without demo actor/fixture selectors', async () => {
+    const api = new FixtureDawamApi(); // unauthenticated initially
+    const meSpy = vi.spyOn(api, 'me');
+    const bootstrapSpy = vi.spyOn(api, 'bootstrap');
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('gate-401')} />);
+
+    expect(await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(bootstrapSpy).not.toHaveBeenCalled();
+
+    // No demo actor selector or fixture mode selector in V2 UI.
+    expect(screen.queryByLabelText(/الممثل التجريبي/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/مصدر البيانات/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/سجل الحضور على الخادم/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/معاينة الرواتب التجريبية/)).not.toBeInTheDocument();
+  });
+
+  it('handles login success, invalid credentials (401), and rate-limit lock (429)', async () => {
+    const api = new FixtureDawamApi();
+    const loginSpy = vi.spyOn(api, 'login');
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('login-states')} />);
+    await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ });
+
+    // Invalid credentials
+    await user.type(screen.getByLabelText(/اسم المستخدم/), 'employee-1');
+    await user.type(screen.getByLabelText(/كلمة المرور/), 'wrong-password');
+    await user.click(screen.getByRole('button', { name: /^تسجيل الدخول$/ }));
+
+    const invalidAlert = await screen.findByRole('alert');
+    expect(invalidAlert).toHaveAttribute('data-error-kind', 'invalid');
+    expect(invalidAlert).toHaveTextContent(/فشل تسجيل الدخول/);
+
+    // Rate-limit / locked state (429)
+    loginSpy.mockRejectedValueOnce(
+      new ApiClientError('محاولات كثيرة جداً', { status: 429, code: 'AUTH_RATE_LIMIT' }),
     );
+    await user.click(screen.getByRole('button', { name: /^تسجيل الدخول$/ }));
+    const lockedAlert = await screen.findByRole('alert');
+    expect(lockedAlert).toHaveAttribute('data-error-kind', 'locked');
+    expect(lockedAlert).toHaveTextContent(/الحساب مقيد مؤقتاً/);
+
+    // Valid login
+    await user.clear(screen.getByLabelText(/كلمة المرور/));
+    await user.type(screen.getByLabelText(/كلمة المرور/), 'synthetic-pass-12345');
+    await user.click(screen.getByRole('button', { name: /^تسجيل الدخول$/ }));
+
+    expect(await screen.findByText(/جلسة موثقة \(employee\)/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /سجل حضوري المسجل على الخادم/ })).toBeInTheDocument();
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('enforces kiosk UI scope (no payroll or attendance log) from server-derived role', async () => {
+    const api = new FixtureDawamApi('kiosk');
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('kiosk')} />);
 
     expect(
       await screen.findByRole('heading', { name: /كشك الفرع — تسجيل حضور اصطناعي/ }),
@@ -53,161 +85,174 @@ describe('Dawam V1-002 App', () => {
     expect(screen.getByText(/نطاق الكشك التجريبي/)).toBeInTheDocument();
     expect(screen.queryByText(/معاينة الرواتب التجريبية/)).not.toBeInTheDocument();
     expect(screen.queryByText(/سجل الحضور على الخادم/)).not.toBeInTheDocument();
-  });
-
-  it('queues punch in IndexedDB when offline and replays with same clientEventId when flushed', async () => {
-    const fixture = new FixtureDawamApi();
-    const postSpy = vi.spyOn(fixture, 'postAttendanceEvent');
-    const outbox = freshOutbox('offline-replay');
-    const user = userEvent.setup();
-
-    // Start offline
-    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
-
-    render(
-      <App
-        injectedApi={fixture}
-        injectedOutbox={outbox}
-        initialMode="fixture"
-        initialActor="employee-1"
-      />,
-    );
-
-    await screen.findByText(/تسجيل الحضور والانصراف/);
-
-    // Note: in fixture mode we still want to test manual outbox queueing when offline;
-    // simulate offline via mode='api' + failing network OR enqueue directly and flush.
-    await user.click(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ }));
-
-    await waitFor(async () => {
-      const items = await outbox.list();
-      expect(items).toHaveLength(1);
-      expect(items[0].status).toBe('synced');
-    });
-
-    expect(postSpy).toHaveBeenCalledTimes(1);
-    const sentClientId = postSpy.mock.calls[0][1].clientEventId;
-    expect(sentClientId).toBeTruthy();
-
-    // Restore navigator.onLine
-    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    expect((screen.getByLabelText(/طريقة التحقق التجريبية/) as HTMLSelectElement).value).toBe('DEMO_PIN');
   });
 
   it('allows admin to view tenant attendance and payroll preview in IQD', async () => {
-    const fixture = new FixtureDawamApi();
-    render(
-      <App
-        injectedApi={fixture}
-        injectedOutbox={freshOutbox('admin')}
-        initialMode="fixture"
-        initialActor="admin"
-      />,
-    );
+    const api = new FixtureDawamApi('admin');
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('admin')} />);
 
     expect(await screen.findByRole('heading', { name: /سجل الحضور على الخادم/ })).toBeInTheDocument();
     expect(await screen.findByRole('heading', { name: /معاينة الرواتب التجريبية/ })).toBeInTheDocument();
     expect((await screen.findAllByText(/د\.ع/)).length).toBeGreaterThanOrEqual(3);
   });
 
-  it('enforces PHONE->DEMO_QR and KIOSK->DEMO_PIN across mount and actor switching', async () => {
-    const fixture = new FixtureDawamApi();
-    const postSpy = vi.spyOn(fixture, 'postAttendanceEvent');
-    const outbox = freshOutbox('source-pairing');
-    const user = userEvent.setup();
+  it('fails closed on offline cold load and blocks login/submission', async () => {
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    const api = new FixtureDawamApi('employee-1');
+    const meSpy = vi.spyOn(api, 'me');
 
-    render(
-      <App
-        injectedApi={fixture}
-        injectedOutbox={outbox}
-        initialMode="fixture"
-        initialActor="employee-1"
-      />,
-    );
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('cold-offline')} />);
 
-    await screen.findByText(/تسجيل الحضور والانصراف/);
-
-    // PHONE mode initializes DEMO_QR and only allows DEMO_QR.
-    const methodSelect = screen.getByLabelText(/طريقة التحقق التجريبية/) as HTMLSelectElement;
-    const codeInput = screen.getByLabelText(/نص QR تجريبي/) as HTMLInputElement;
-    expect(methodSelect.value).toBe('DEMO_QR');
-    expect(Array.from(methodSelect.options).map((o) => o.value)).toEqual(['DEMO_QR']);
-    expect(codeInput.value).toBe('DEMO-QR');
-
-    await user.click(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ }));
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1));
-    expect(postSpy.mock.calls[0][1]).toMatchObject({
-      employeeId: 'employee-1',
-      source: 'PHONE',
-      verification: 'DEMO_QR',
-    });
-
-    // Switch actor to kiosk: updates to DEMO_PIN and 0000 default.
-    await user.selectOptions(screen.getByLabelText(/الممثل التجريبي/), 'kiosk');
-    await screen.findByRole('heading', { name: /كشك الفرع — تسجيل حضور اصطناعي/ });
-
-    const kioskMethod = screen.getByLabelText(/طريقة التحقق التجريبية/) as HTMLSelectElement;
-    const kioskCode = screen.getByLabelText(/رمز PIN تجريبي/) as HTMLInputElement;
-    expect(kioskMethod.value).toBe('DEMO_PIN');
-    expect(Array.from(kioskMethod.options).map((o) => o.value)).toEqual(['DEMO_PIN']);
-    expect(kioskCode.value).toBe('0000');
-
-    await user.click(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ }));
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
-    expect(postSpy.mock.calls[1][1]).toMatchObject({
-      source: 'KIOSK',
-      verification: 'DEMO_PIN',
-    });
-
-    // Switch back to employee-2: resets to DEMO_QR and DEMO-QR default.
-    await user.selectOptions(screen.getByLabelText(/الممثل التجريبي/), 'employee-2');
-    await screen.findByText(/تسجيل الحضور والانصراف/);
-    expect((screen.getByLabelText(/طريقة التحقق التجريبية/) as HTMLSelectElement).value).toBe('DEMO_QR');
-    expect((screen.getByLabelText(/نص QR تجريبي/) as HTMLInputElement).value).toBe('DEMO-QR');
+    expect(await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
+    expect(meSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /^تسجيل الدخول$/ })).toBeDisabled();
+    expect(screen.queryByText(/تسجيل الحضور والانصراف/)).not.toBeInTheDocument();
   });
 
-  it('prevents incompatible submission before enqueue in PunchCard', async () => {
-    const onSubmitPunch = vi.fn().mockResolvedValue(undefined);
+  it('clears sensitive state on logout and locks UI on offline logout until online completion', async () => {
+    const api = new FixtureDawamApi('employee-1');
     const user = userEvent.setup();
 
-    render(
-      <PunchCard
-        mode="employee"
-        employees={[
-          { id: 'employee-1', displayName: 'موظف ١', companyId: 'company-demo-1', branchId: 'branch-1' },
-        ]}
-        fixedEmployeeId="employee-1"
-        onSubmitPunch={onSubmitPunch}
-      />,
-    );
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('offline-logout')} />);
+    await screen.findByRole('heading', { name: /سجل حضوري المسجل على الخادم/ });
 
-    const methodSelect = screen.getByLabelText(/طريقة التحقق التجريبية/) as HTMLSelectElement;
-    // Even if a DOM event attempts to force an incompatible value, submission is blocked before enqueue.
-    fireEvent.change(methodSelect, { target: { value: 'DEMO_PIN' } });
+    // Go offline before logout
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
 
-    await user.click(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ }));
-    expect(onSubmitPunch).not.toHaveBeenCalled();
-    expect(await screen.findByRole('alert')).toHaveTextContent('طريقة التحقق غير متوافقة');
+    await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
+
+    expect(
+      await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/سجل حضوري المسجل على الخادم/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/معاينة الرواتب التجريبية/)).not.toBeInTheDocument();
+
+    const completeBtn = screen.getByRole('button', { name: /إكمال تسجيل الخروج/ });
+    expect(completeBtn).toBeDisabled();
+
+    // Reconnect and complete server revocation
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+
+    expect(completeBtn).not.toBeDisabled();
+    await user.click(completeBtn);
+
+    expect(await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
   });
 
-  it('queues valid PHONE+DEMO_QR offline in API mode and replays once on reconnect', async () => {
-    const outbox = freshOutbox('api-offline-replay');
+  it('queues offline punch in authenticated tab, isolates across accounts, and replays after same-actor reauth', async () => {
+    const outbox = freshOutbox('cross-account-replay');
+    const api = new FixtureDawamApi('employee-1');
+    const postSpy = vi.spyOn(api, 'postAttendanceEvent');
     const user = userEvent.setup();
-    const postMock = vi.fn(async (_actor, input) => ({
-      ...input,
-      id: 'srv-evt-1',
-      status: 'ACCEPTED' as const,
-      receivedAt: '2026-12-18T08:00:00.000Z',
-    }));
 
+    render(<App injectedApi={api} injectedOutbox={outbox} />);
+    await screen.findByText(/تسجيل الحضور والانصراف/);
+
+    // Go offline in authenticated tab and queue a punch as employee-1
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    await user.click(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ }));
+
+    let queuedId = '';
+    await waitFor(async () => {
+      const items = await outbox.list({
+        companyId: 'company-1',
+        actorId: 'employee-1',
+        apiOrigin: window.location.origin,
+      });
+      expect(items).toHaveLength(1);
+      expect(items[0].status).toBe('pending');
+      queuedId = items[0].clientEventId;
+    });
+    expect(postSpy).not.toHaveBeenCalled();
+
+    // Simulate logout (online) and login as employee-2
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    // Note: test logout before triggering online event by clicking logout while online state is false -> or reset session
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    // Wait for employee-1 replay on reconnect
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      expect(postSpy.mock.calls[0][0].clientEventId).toBe(queuedId);
+    });
+
+    // Now test cross-account isolation: queue another item for employee-1 offline, logout, login as employee-2
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    await user.click(screen.getByRole('button', { name: /تسجيل خروج \(OUT\)/ }));
+
+    let emp1PendingId = '';
+    await waitFor(async () => {
+      const items = await outbox.list({
+        companyId: 'company-1',
+        actorId: 'employee-1',
+        apiOrigin: window.location.origin,
+      });
+      const pending = items.find((i) => i.status === 'pending');
+      expect(pending).toBeDefined();
+      emp1PendingId = pending!.clientEventId;
+    });
+
+    // Lock via offline logout, come online, complete logout, and sign in as employee-2
+    await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    await user.click(await screen.findByRole('button', { name: /إكمال تسجيل الخروج/ }));
+    await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ });
+
+    await user.type(screen.getByLabelText(/اسم المستخدم/), 'employee-2');
+    await user.type(screen.getByLabelText(/كلمة المرور/), 'synthetic-pass-12345');
+    await user.click(screen.getByRole('button', { name: /^تسجيل الدخول$/ }));
+
+    await screen.findByText(/جلسة موثقة \(employee\)/);
+    // employee-2 must NOT see or replay employee-1's queued item
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/لا توجد أحداث في صندوق الصادر المحلي حالياً/)).toBeInTheDocument();
+
+    // Logout employee-2 and log back in as employee-1 -> queued item replays!
+    await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
+    await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ });
+    await user.type(screen.getByLabelText(/اسم المستخدم/), 'employee-1');
+    await user.type(screen.getByLabelText(/كلمة المرور/), 'synthetic-pass-12345');
+    await user.click(screen.getByRole('button', { name: /^تسجيل الدخول$/ }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledTimes(2);
+      expect(postSpy.mock.calls[1][0].clientEventId).toBe(emp1PendingId);
+    });
+  });
+
+  it('halts replay and returns to login on 401 during protected action', async () => {
+    const outbox = freshOutbox('401-halt');
     const api: DawamApi = {
       kind: 'api',
       health: vi.fn().mockResolvedValue({ status: 'ok' }),
+      login: vi.fn(),
+      me: vi.fn().mockResolvedValue({
+        actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+        csrfToken: 'csrf-1',
+      }),
+      logout: vi.fn(),
       bootstrap: vi.fn().mockResolvedValue({
-        actor: { id: 'employee-1', role: 'employee', companyId: 'company-demo-1', employeeId: 'employee-1' },
+        actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
         branch: { id: 'branch-1', name: 'الفرع التجريبي الأول' },
-        employees: [
-          { id: 'employee-1', displayName: 'موظف ١', companyId: 'company-demo-1', branchId: 'branch-1' },
-        ],
+        employees: [{ id: 'employee-1', displayName: 'موظف ١', companyId: 'company-1', branchId: 'branch-1' }],
       }),
       listAttendance: vi.fn().mockResolvedValue({ events: [] }),
       payrollPreview: vi.fn().mockResolvedValue({
@@ -221,46 +266,49 @@ describe('Dawam V1-002 App', () => {
         workedMinutes: 0,
         warnings: [],
       }),
-      postAttendanceEvent: postMock,
+      postAttendanceEvent: vi.fn().mockRejectedValue(
+        new ApiClientError('Session expired', { status: 401, code: 'AUTH_REQUIRED' }),
+      ),
     };
+    const user = userEvent.setup();
 
-    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    render(<App injectedApi={api} injectedOutbox={outbox} />);
+    await screen.findByText(/تسجيل الحضور والانصراف/);
+
+    await user.click(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ }));
+
+    expect(await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveAttribute('data-error-kind', 'session_expired');
+  });
+
+  it('prevents incompatible submission before enqueue in PunchCard', async () => {
+    const onSubmitPunch = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
 
     render(
-      <App
-        injectedApi={api}
-        injectedOutbox={outbox}
-        initialMode="api"
-        initialActor="employee-1"
+      <PunchCard
+        mode="employee"
+        employees={[
+          { id: 'employee-1', displayName: 'موظف ١', companyId: 'company-1', branchId: 'branch-1' },
+        ]}
+        fixedEmployeeId="employee-1"
+        onSubmitPunch={onSubmitPunch}
       />,
     );
 
-    await screen.findByText(/تسجيل الحضور والانصراف/);
+    const methodSelect = screen.getByLabelText(/طريقة التحقق التجريبية/) as HTMLSelectElement;
+    fireEvent.change(methodSelect, { target: { value: 'DEMO_PIN' } });
+
     await user.click(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ }));
+    expect(onSubmitPunch).not.toHaveBeenCalled();
+    expect(await screen.findByRole('alert')).toHaveTextContent('طريقة التحقق غير متوافقة');
+  });
 
-    let queuedId = '';
-    await waitFor(async () => {
-      const items = await outbox.list();
-      expect(items).toHaveLength(1);
-      expect(items[0].status).toBe('pending');
-      expect(items[0].payload.source).toBe('PHONE');
-      expect(items[0].payload.verification).toBe('DEMO_QR');
-      queuedId = items[0].clientEventId;
-    });
-    expect(postMock).not.toHaveBeenCalled();
-
-    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
-    await act(async () => {
-      window.dispatchEvent(new Event('online'));
-    });
-
-    await waitFor(async () => {
-      const items = await outbox.list();
-      expect(items[0].status).toBe('synced');
-    });
-    expect(postMock).toHaveBeenCalledTimes(1);
-    expect(postMock.mock.calls[0][1].clientEventId).toBe(queuedId);
-    expect(postMock.mock.calls[0][1].source).toBe('PHONE');
-    expect(postMock.mock.calls[0][1].verification).toBe('DEMO_QR');
+  it('excludes /api/* and /health from service worker cache and uses versioned v2 shell cache', () => {
+    expect(swSource).toContain("const SHELL_CACHE = 'dawam-shell-v2'");
+    expect(swSource).toContain("url.pathname.startsWith('/api/')");
+    expect(swSource).toContain("url.pathname === '/health'");
+    expect(swSource).toContain("request.headers.has('X-Dawam-CSRF')");
   });
 });
