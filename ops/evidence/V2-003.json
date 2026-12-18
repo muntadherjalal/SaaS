@@ -2,7 +2,7 @@
   "schema": 1,
   "task": "V2-003",
   "testedSha": "f10100db2147843d7d5c9f1a5936267292056860",
-  "createdAt": "2026-12-18T20:55:25.836Z",
+  "createdAt": "2026-12-18T20:58:58.888Z",
   "checks": {
     "preflight": {
       "status": "pass"
@@ -10,18 +10,6 @@
     "api_dependencies": {
       "status": "existing",
       "note": "reused installed dependencies"
-    },
-    "api_tests": {
-      "exitCode": 0,
-      "status": "fail",
-      "counts": {
-        "total": null,
-        "passed": null,
-        "failed": null,
-        "skipped": null,
-        "cancelled": null,
-        "todo": null
-      }
     },
     "api_typecheck": {
       "exitCode": 0,
@@ -55,10 +43,32 @@
       "exitCode": 0,
       "status": "pass"
     },
+    "api_tests": {
+      "exitCode": 0,
+      "status": "pass",
+      "counts": {
+        "total": 23,
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      }
+    },
     "postflight": {
       "status": "pass"
     }
   },
   "runtime": "not_run",
-  "status": "checks_failed"
+  "status": "automated_checks_passed_runtime_pending",
+  "previousReceiptCommit": "44999354452bb683ed78a1420a8ebd276d2b8b85",
+  "reusedChecks": [
+    "api_dependencies",
+    "api_typecheck",
+    "api_build",
+    "web_dependencies",
+    "web_tests",
+    "web_typecheck",
+    "web_build"
+  ]
 }
