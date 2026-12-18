@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "task": "V2-003",
+  "testedSha": "f10100db2147843d7d5c9f1a5936267292056860",
+  "createdAt": "2026-12-18T20:55:25.836Z",
+  "checks": {
+    "preflight": {
+      "status": "pass"
+    },
+    "api_dependencies": {
+      "status": "existing",
+      "note": "reused installed dependencies"
+    },
+    "api_tests": {
+      "exitCode": 0,
+      "status": "fail",
+      "counts": {
+        "total": null,
+        "passed": null,
+        "failed": null,
+        "skipped": null,
+        "cancelled": null,
+        "todo": null
+      }
+    },
+    "api_typecheck": {
+      "exitCode": 0,
+      "status": "pass"
+    },
+    "api_build": {
+      "exitCode": 0,
+      "status": "pass"
+    },
+    "web_dependencies": {
+      "exitCode": 0,
+      "status": "pass"
+    },
+    "web_tests": {
+      "exitCode": 0,
+      "status": "pass",
+      "counts": {
+        "total": 31,
+        "passed": 31,
+        "failed": 0,
+        "skipped": 0,
+        "todo": 0,
+        "cancelled": 0
+      }
+    },
+    "web_typecheck": {
+      "exitCode": 0,
+      "status": "pass"
+    },
+    "web_build": {
+      "exitCode": 0,
+      "status": "pass"
+    },
+    "postflight": {
+      "status": "pass"
+    }
+  },
+  "runtime": "not_run",
+  "status": "checks_failed"
+}
