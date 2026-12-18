@@ -291,4 +291,88 @@ describe('IndexedDbOutbox (V2 Principal-Scoped)', () => {
     expect(stored?.status).toBe('rejected');
     expect(stored?.payload).toEqual({ ...originalInput, clientEventId: record.clientEventId });
   });
+
+  it('recovers stale interrupted syncing records without interfering with fresh syncing in another tab', async () => {
+    const dbName = uniqueDbName('stale-syncing');
+    const outbox = new IndexedDbOutbox(dbName);
+    const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+
+    const staleRecord = await outbox.enqueue(SCOPE_EMP1, {
+      clientEventId: 'stale-cid-1',
+      employeeId: 'employee-1',
+      kind: 'IN',
+      occurredAt: '2026-12-18T07:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+    await outbox.put({
+      ...staleRecord,
+      status: 'syncing',
+      attempts: 1,
+      updatedAt: new Date(nowMs - 120_000).toISOString(),
+    });
+
+    const freshTabRecord = await outbox.enqueue(SCOPE_EMP1, {
+      clientEventId: 'fresh-tab-cid-2',
+      employeeId: 'employee-1',
+      kind: 'OUT',
+      occurredAt: '2026-12-18T08:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+    await outbox.put({
+      ...freshTabRecord,
+      status: 'syncing',
+      attempts: 1,
+      updatedAt: new Date(nowMs - 2_000).toISOString(),
+    });
+
+    const workingApi = new FixtureDawamApi('employee-1');
+    const postSpy = vi.spyOn(workingApi, 'postAttendanceEvent');
+
+    const summary = await outbox.flushPending(workingApi, SCOPE_EMP1, {
+      syncingStaleMs: 60_000,
+      nowMs,
+    });
+
+    // Stale record was recovered and synced with its immutable clientEventId.
+    expect(summary.synced).toBe(1);
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(postSpy.mock.calls[0][0].clientEventId).toBe('stale-cid-1');
+
+    // Fresh syncing record (active in another tab) was NOT touched or double-sent.
+    const freshAfter = await outbox.get('fresh-tab-cid-2', SCOPE_EMP1);
+    expect(freshAfter?.status).toBe('syncing');
+  });
+
+  it('cancels sendItem before dispatching postAttendanceEvent when shouldContinue becomes false after IndexedDB writes', async () => {
+    const dbName = uniqueDbName('cancel-before-dispatch');
+    const outbox = new IndexedDbOutbox(dbName);
+    const rec = await outbox.enqueue(SCOPE_EMP1, {
+      employeeId: 'employee-1',
+      kind: 'IN',
+      occurredAt: '2026-12-18T07:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+
+    const api = new FixtureDawamApi('employee-1');
+    const postSpy = vi.spyOn(api, 'postAttendanceEvent');
+
+    let checks = 0;
+    const res = await outbox.sendItem(rec.clientEventId, api, SCOPE_EMP1, {
+      // Allow initial checks, then return false right before postAttendanceEvent dispatch
+      shouldContinue: () => {
+        checks += 1;
+        return checks < 3;
+      },
+    });
+
+    expect(res.cancelled).toBe(true);
+    expect(postSpy).not.toHaveBeenCalled();
+
+    const stored = await outbox.get(rec.clientEventId, SCOPE_EMP1);
+    expect(stored?.status).toBe('pending');
+    expect(stored?.attempts).toBe(0);
+  });
 });

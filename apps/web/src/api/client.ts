@@ -32,6 +32,14 @@ export function isAuthFailureError(err: unknown): boolean {
   return false;
 }
 
+/**
+ * Only HTTP 401 confirms the server session is no longer active.
+ * A 403 CSRF_INVALID response is NOT proof of session revocation.
+ */
+export function isSessionRevokedError(err: unknown): boolean {
+  return err instanceof ApiClientError && err.status === 401;
+}
+
 export function normalizeBaseUrl(raw?: string): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return '';
@@ -43,6 +51,7 @@ export class HttpDawamApi implements DawamApi {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private csrfToken: string | null = null;
+  private sessionGeneration = 0;
 
   constructor(baseUrl: string = '', fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args)) {
     this.baseUrl = normalizeBaseUrl(baseUrl);
@@ -53,8 +62,18 @@ export class HttpDawamApi implements DawamApi {
     return this.csrfToken;
   }
 
-  clearSession(): void {
+  getSessionGeneration(): number {
+    return this.sessionGeneration;
+  }
+
+  advanceSessionGeneration(): number {
+    this.sessionGeneration += 1;
     this.csrfToken = null;
+    return this.sessionGeneration;
+  }
+
+  clearSession(): void {
+    this.advanceSessionGeneration();
   }
 
   private url(path: string): string {
@@ -64,14 +83,15 @@ export class HttpDawamApi implements DawamApi {
   private async request<T>(
     path: string,
     init: RequestInit = {},
-    options: { includeCsrf?: boolean } = {},
+    options: { includeCsrf?: boolean; generation?: number } = {},
   ): Promise<T> {
+    const requestGen = options.generation ?? this.sessionGeneration;
     const headers = new Headers(init.headers);
     headers.set('Accept', 'application/json');
     if (init.body !== undefined) {
       headers.set('Content-Type', 'application/json');
     }
-    if (options.includeCsrf && this.csrfToken) {
+    if (options.includeCsrf && this.csrfToken && requestGen === this.sessionGeneration) {
       headers.set('X-Dawam-CSRF', this.csrfToken);
     }
 
@@ -118,7 +138,7 @@ export class HttpDawamApi implements DawamApi {
         status: response.status,
         code,
       });
-      if (isAuthFailureError(error)) {
+      if (isAuthFailureError(error) && requestGen === this.sessionGeneration) {
         this.csrfToken = null;
       }
       throw error;
@@ -132,30 +152,42 @@ export class HttpDawamApi implements DawamApi {
   }
 
   async login(input: LoginRequest): Promise<AuthSessionResponse> {
-    const res = await this.request<AuthSessionResponse>('/api/v1/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
-    this.csrfToken = res.csrfToken;
+    const gen = this.sessionGeneration;
+    const res = await this.request<AuthSessionResponse>(
+      '/api/v1/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      { generation: gen },
+    );
+    if (gen === this.sessionGeneration) {
+      this.csrfToken = res.csrfToken;
+    }
     return res;
   }
 
   async me(): Promise<AuthSessionResponse> {
-    const res = await this.request<AuthSessionResponse>('/api/v1/auth/me', {
-      method: 'GET',
-    });
-    this.csrfToken = res.csrfToken;
+    const gen = this.sessionGeneration;
+    const res = await this.request<AuthSessionResponse>(
+      '/api/v1/auth/me',
+      { method: 'GET' },
+      { generation: gen },
+    );
+    if (gen === this.sessionGeneration) {
+      this.csrfToken = res.csrfToken;
+    }
     return res;
   }
 
   async logout(): Promise<void> {
-    try {
-      await this.request<void>(
-        '/api/v1/auth/logout',
-        { method: 'POST' },
-        { includeCsrf: true },
-      );
-    } finally {
+    const gen = this.sessionGeneration;
+    await this.request<void>(
+      '/api/v1/auth/logout',
+      { method: 'POST' },
+      { includeCsrf: true, generation: gen },
+    );
+    if (gen === this.sessionGeneration) {
       this.csrfToken = null;
     }
   }

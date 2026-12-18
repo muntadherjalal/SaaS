@@ -33,6 +33,7 @@ export interface OutboxRecord {
 
 export const DEFAULT_V2_OUTBOX_DB_NAME = 'dawam_outbox_v2';
 export const MAX_TRANSIENT_ATTEMPTS = 5;
+export const DEFAULT_SYNCING_STALE_MS = 60_000;
 const STORE_NAME = 'outbox_events';
 const DB_VERSION = 1;
 
@@ -99,11 +100,13 @@ export interface FlushSummary {
   rejected: number;
   failed: number;
   haltedAuth: boolean;
+  cancelled: boolean;
 }
 
 export interface SendItemResult {
   record?: OutboxRecord;
   authFailure: boolean;
+  cancelled?: boolean;
 }
 
 export class IndexedDbOutbox {
@@ -112,6 +115,42 @@ export class IndexedDbOutbox {
 
   constructor(dbName: string = DEFAULT_V2_OUTBOX_DB_NAME) {
     this.dbName = dbName;
+  }
+
+  private isStaleSyncing(record: OutboxRecord, syncingStaleMs: number, nowMs: number): boolean {
+    if (record.status !== 'syncing') return false;
+    if (this.inFlight.has(record.clientEventId)) return false;
+    const updatedMs = Date.parse(record.updatedAt);
+    if (!Number.isFinite(updatedMs)) return true;
+    return nowMs - updatedMs >= syncingStaleMs;
+  }
+
+  async recoverInterruptedSyncing(
+    scope: OutboxScope,
+    options?: { maxAttempts?: number; syncingStaleMs?: number; nowMs?: number },
+  ): Promise<number> {
+    const maxAttempts = options?.maxAttempts ?? MAX_TRANSIENT_ATTEMPTS;
+    const syncingStaleMs = options?.syncingStaleMs ?? DEFAULT_SYNCING_STALE_MS;
+    const nowMs = options?.nowMs ?? Date.now();
+    const items = await this.list(scope);
+    let recovered = 0;
+
+    for (const item of items) {
+      if (!this.isStaleSyncing(item, syncingStaleMs, nowMs)) continue;
+      const exhausted = item.attempts >= maxAttempts;
+      const updated: OutboxRecord = {
+        ...item,
+        status: exhausted ? 'failed' : 'pending',
+        updatedAt: new Date(nowMs).toISOString(),
+        lastError: exhausted
+          ? 'تجاوز الحدث الحد الأقصى لمحاولات المزامنة بعد انقطاع سابق.'
+          : 'تمت استعادة حدث متوقف أثناء المزامنة وسيُعاد إرساله.',
+      };
+      await this.put(updated);
+      recovered += 1;
+    }
+
+    return recovered;
   }
 
   async list(scope: OutboxScope): Promise<OutboxRecord[]> {
@@ -199,14 +238,28 @@ export class IndexedDbOutbox {
     clientEventId: string,
     api: DawamApi,
     scope: OutboxScope,
+    options?: { shouldContinue?: () => boolean },
   ): Promise<SendItemResult> {
+    const shouldContinue = options?.shouldContinue;
+    if (shouldContinue && !shouldContinue()) {
+      return { record: undefined, authFailure: false, cancelled: true };
+    }
+
     if (this.inFlight.has(clientEventId)) {
       return { record: await this.get(clientEventId, scope), authFailure: false };
     }
 
     const current = await this.get(clientEventId, scope);
+    if (shouldContinue && !shouldContinue()) {
+      return { record: current, authFailure: false, cancelled: true };
+    }
     if (!current) return { record: undefined, authFailure: false };
-    if (current.status === 'synced' || current.status === 'conflict' || current.status === 'rejected') {
+    if (
+      current.status === 'synced' ||
+      current.status === 'conflict' ||
+      current.status === 'rejected' ||
+      current.status === 'syncing'
+    ) {
       return { record: current, authFailure: false };
     }
 
@@ -221,6 +274,12 @@ export class IndexedDbOutbox {
         lastErrorCode: undefined,
       };
       await this.put(syncingRecord);
+
+      // Re-check active session generation immediately before dispatching the protected mutation.
+      if (shouldContinue && !shouldContinue()) {
+        await this.put(current);
+        return { record: current, authFailure: false, cancelled: true };
+      }
 
       let response: AttendanceEvent;
       try {
@@ -282,10 +341,49 @@ export class IndexedDbOutbox {
   async flushPending(
     api: DawamApi,
     scope: OutboxScope,
-    options?: { includeFailed?: boolean; maxAttempts?: number },
+    options?: {
+      includeFailed?: boolean;
+      maxAttempts?: number;
+      syncingStaleMs?: number;
+      nowMs?: number;
+      shouldContinue?: () => boolean;
+    },
   ): Promise<FlushSummary> {
+    const shouldContinue = options?.shouldContinue;
+    const summary: FlushSummary = {
+      attempted: 0,
+      synced: 0,
+      review: 0,
+      conflicts: 0,
+      rejected: 0,
+      failed: 0,
+      haltedAuth: false,
+      cancelled: false,
+    };
+
+    if (shouldContinue && !shouldContinue()) {
+      summary.cancelled = true;
+      return summary;
+    }
+
     const maxAttempts = options?.maxAttempts ?? MAX_TRANSIENT_ATTEMPTS;
+    await this.recoverInterruptedSyncing(scope, {
+      maxAttempts,
+      syncingStaleMs: options?.syncingStaleMs,
+      nowMs: options?.nowMs,
+    });
+
+    if (shouldContinue && !shouldContinue()) {
+      summary.cancelled = true;
+      return summary;
+    }
+
     const items = await this.list(scope);
+    if (shouldContinue && !shouldContinue()) {
+      summary.cancelled = true;
+      return summary;
+    }
+
     // Send oldest first to preserve chronological ordering during replay.
     const candidates = items
       .slice()
@@ -298,19 +396,23 @@ export class IndexedDbOutbox {
         return false;
       });
 
-    const summary: FlushSummary = {
-      attempted: 0,
-      synced: 0,
-      review: 0,
-      conflicts: 0,
-      rejected: 0,
-      failed: 0,
-      haltedAuth: false,
-    };
-
     for (const item of candidates) {
+      if (shouldContinue && !shouldContinue()) {
+        summary.cancelled = true;
+        break;
+      }
       summary.attempted += 1;
-      const { record: result, authFailure } = await this.sendItem(item.clientEventId, api, scope);
+      const { record: result, authFailure, cancelled } = await this.sendItem(
+        item.clientEventId,
+        api,
+        scope,
+        { shouldContinue },
+      );
+      if (cancelled) {
+        summary.attempted -= 1;
+        summary.cancelled = true;
+        break;
+      }
       if (authFailure) {
         summary.haltedAuth = true;
         break;

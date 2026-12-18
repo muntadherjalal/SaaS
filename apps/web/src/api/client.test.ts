@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiClientError, HttpDawamApi } from './client';
+import { ApiClientError, HttpDawamApi, isSessionRevokedError } from './client';
 
 describe('HttpDawamApi (V2 Auth)', () => {
   it('calls relative URLs with same-origin credentials and no legacy demo actor header', async () => {
@@ -136,5 +136,96 @@ describe('HttpDawamApi (V2 Auth)', () => {
       expect((err as ApiClientError).isNetworkError).toBe(true);
       expect((err as ApiClientError).code).toBe('NETWORK_ERROR');
     }
+  });
+
+  it('guards CSRF updates and 401 clearing against stale session generations', async () => {
+    let resolveStaleMe!: (res: Response) => void;
+    let resolveStaleProtected!: (res: Response) => void;
+
+    const fetchMock = vi
+      .fn()
+      // 1. Stale me() in gen 0
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveStaleMe = resolve;
+          }),
+      )
+      // 2. Stale protected call in gen 0 that will return 401 later
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveStaleProtected = resolve;
+          }),
+      )
+      // 3. New login() in gen 1
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-2', role: 'employee', companyId: 'company-1', employeeId: 'employee-2' },
+            csrfToken: 'csrf-new-gen1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    const staleMePromise = api.me();
+    const staleProtectedPromise = api.listAttendance();
+
+    // Advance session generation (e.g., logout/login switch)
+    api.advanceSessionGeneration();
+    await api.login({ username: 'employee-2', password: 'synthetic-test-password-123' });
+    expect(api.getCsrfToken()).toBe('csrf-new-gen1');
+
+    // Now resolve stale gen-0 responses
+    resolveStaleMe(
+      new Response(
+        JSON.stringify({
+          actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+          csrfToken: 'csrf-stale-gen0',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await staleMePromise;
+    expect(api.getCsrfToken()).toBe('csrf-new-gen1');
+
+    resolveStaleProtected(
+      new Response(
+        JSON.stringify({ error: { code: 'AUTH_REQUIRED', message: 'Expired' } }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await expect(staleProtectedPromise).rejects.toMatchObject({ status: 401 });
+    // Stale 401 must NOT wipe the new session's CSRF token
+    expect(api.getCsrfToken()).toBe('csrf-new-gen1');
+  });
+
+  it('retains CSRF token on logout network error and distinguishes 401 from 403 CSRF_INVALID', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-logout-test',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockRejectedValueOnce(new TypeError('Offline'));
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.me();
+    await expect(api.logout()).rejects.toMatchObject({ isNetworkError: true });
+    expect(api.getCsrfToken()).toBe('csrf-logout-test');
+
+    expect(
+      isSessionRevokedError(new ApiClientError('Unauthorized', { status: 401, code: 'AUTH_REQUIRED' })),
+    ).toBe(true);
+    expect(
+      isSessionRevokedError(new ApiClientError('Bad CSRF', { status: 403, code: 'CSRF_INVALID' })),
+    ).toBe(false);
   });
 });

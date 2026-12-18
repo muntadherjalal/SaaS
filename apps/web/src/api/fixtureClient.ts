@@ -100,15 +100,26 @@ export class FixtureDawamApi implements DawamApi {
   private seq = 100;
   private currentActor: BootstrapActor | null;
   private currentCsrf: string | null;
+  private sessionGeneration = 0;
 
   constructor(initialActor?: DemoActor) {
     this.currentActor = initialActor ? { ...ACTOR_PROFILES[initialActor] } : null;
     this.currentCsrf = initialActor ? `fixture-csrf-${initialActor}` : null;
   }
 
-  clearSession(): void {
+  getSessionGeneration(): number {
+    return this.sessionGeneration;
+  }
+
+  advanceSessionGeneration(): number {
+    this.sessionGeneration += 1;
     this.currentActor = null;
     this.currentCsrf = null;
+    return this.sessionGeneration;
+  }
+
+  clearSession(): void {
+    this.advanceSessionGeneration();
   }
 
   private requireActor(): BootstrapActor {

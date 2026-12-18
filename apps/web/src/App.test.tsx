@@ -2,8 +2,9 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import swSource from '../public/sw.js?raw';
-import App from './App';
-import { ApiClientError } from './api/client';
+import viteConfigSource from '../vite.config.ts?raw';
+import App, { PENDING_LOGOUT_STORAGE_KEY } from './App';
+import { ApiClientError, HttpDawamApi } from './api/client';
 import { FixtureDawamApi } from './api/fixtureClient';
 import { DawamApi } from './api/types';
 import { PunchCard } from './components/PunchCard';
@@ -310,5 +311,166 @@ describe('Dawam V2-002 App', () => {
     expect(swSource).toContain("url.pathname.startsWith('/api/')");
     expect(swSource).toContain("url.pathname === '/health'");
     expect(swSource).toContain("request.headers.has('X-Dawam-CSRF')");
+  });
+
+  it('enforces strictPort 5174 on loopback 127.0.0.1 for server and preview with /api and /health proxy', () => {
+    expect(viteConfigSource).toContain("host: '127.0.0.1'");
+    expect(viteConfigSource).toContain('port: 5174');
+    expect(viteConfigSource).toContain('strictPort: true');
+    expect(viteConfigSource).toContain("target: 'http://127.0.0.1:3002'");
+    expect(viteConfigSource).toContain('preview:');
+    expect(viteConfigSource).toContain('proxy: API_PROXY');
+  });
+
+  it('sends X-Dawam-CSRF on online logout, keeps lock on 403 CSRF_INVALID, and persists offline logout lock across reloads', async () => {
+    const fetchMock = vi
+      .fn()
+      // 1. Initial /me
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-emp1-a',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 2. bootstrap
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            branch: { id: 'branch-1', name: 'الفرع التجريبي الأول' },
+            employees: [{ id: 'employee-1', displayName: 'موظف ١', companyId: 'company-1', branchId: 'branch-1' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 3. listAttendance
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ events: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 4. payrollPreview
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            employeeId: 'employee-1',
+            month: '2026-12',
+            currency: 'IQD',
+            policy: 'monthly',
+            baseAmount: 900000,
+            adjustmentsAmount: 50000,
+            totalAmount: 950000,
+            workedMinutes: 0,
+            warnings: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 5. First logout attempt returns 403 CSRF_INVALID -> must NOT unlock!
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ error: { code: 'CSRF_INVALID', message: 'Invalid CSRF' } }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 6. On completion after reload: /me refreshes CSRF
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-emp1-fresh',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 7. Completion /logout succeeds with 204
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    const user = userEvent.setup();
+
+    const { unmount } = render(<App injectedApi={api} injectedOutbox={freshOutbox('logout-csrf-persist')} />);
+    await screen.findByRole('heading', { name: /سجل حضوري المسجل على الخادم/ });
+
+    await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
+
+    // Verify X-Dawam-CSRF was sent on the logout request
+    const [logoutUrl, logoutInit] = fetchMock.mock.calls[4] as [string, RequestInit];
+    expect(logoutUrl).toBe('/api/v1/auth/logout');
+    expect(new Headers(logoutInit.headers).get('X-Dawam-CSRF')).toBe('csrf-emp1-a');
+
+    // 403 CSRF_INVALID must keep UI locked and preserve non-sensitive pending logout marker
+    expect(
+      await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
+    ).toBeInTheDocument();
+    expect(localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY)).toBe('1');
+    // Only the non-sensitive pending logout marker is stored; no tokens or credentials
+    expect(localStorage.length).toBe(1);
+
+    // Simulate page reload by unmounting and rendering a fresh App instance
+    unmount();
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('logout-csrf-persist-reload')} />);
+
+    expect(
+      await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
+    ).toBeInTheDocument();
+    // /me was NOT called on reload while lock marker is active
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    // Complete logout online: calls /me for fresh CSRF, then /logout with fresh CSRF
+    await user.click(screen.getByRole('button', { name: /إكمال تسجيل الخروج/ }));
+    expect(await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
+    expect(localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY)).toBeNull();
+
+    const [completeLogoutUrl, completeLogoutInit] = fetchMock.mock.calls[6] as [string, RequestInit];
+    expect(completeLogoutUrl).toBe('/api/v1/auth/logout');
+    expect(new Headers(completeLogoutInit.headers).get('X-Dawam-CSRF')).toBe('csrf-emp1-fresh');
+  });
+
+  it('ignores delayed bootstrap responses from a prior session after logout', async () => {
+    let resolveDelayedBootstrap!: (value: Awaited<ReturnType<DawamApi['bootstrap']>>) => void;
+    const delayedBootstrapPromise = new Promise<Awaited<ReturnType<DawamApi['bootstrap']>>>((resolve) => {
+      resolveDelayedBootstrap = resolve;
+    });
+
+    const api: DawamApi = {
+      kind: 'api',
+      health: vi.fn().mockResolvedValue({ status: 'ok' }),
+      login: vi.fn(),
+      me: vi.fn().mockResolvedValue({
+        actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+        csrfToken: 'csrf-1',
+      }),
+      logout: vi.fn().mockResolvedValue(undefined),
+      bootstrap: vi.fn().mockReturnValueOnce(delayedBootstrapPromise),
+      listAttendance: vi.fn().mockResolvedValue({ events: [] }),
+      payrollPreview: vi.fn(),
+      postAttendanceEvent: vi.fn(),
+    };
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('stale-bootstrap-race')} />);
+    await screen.findByText(/تسجيل الخروج/);
+
+    // Logout while bootstrap() is still in flight
+    await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
+    await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ });
+
+    // Now resolve the delayed bootstrap from the old session
+    await act(async () => {
+      resolveDelayedBootstrap({
+        actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+        branch: { id: 'branch-1', name: 'الفرع المسرب' },
+        employees: [{ id: 'employee-1', displayName: 'موظف ١', companyId: 'company-1', branchId: 'branch-1' }],
+      });
+    });
+
+    // Old branch name / protected UI must NOT appear
+    expect(screen.queryByText(/الفرع المسرب/)).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
   });
 });

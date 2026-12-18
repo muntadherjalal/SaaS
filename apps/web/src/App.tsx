@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ApiClientError, HttpDawamApi, isAuthFailureError } from './api/client';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ApiClientError,
+  HttpDawamApi,
+  isAuthFailureError,
+  isSessionRevokedError,
+} from './api/client';
 import {
   AttendanceEvent,
   BootstrapActor,
@@ -20,6 +25,8 @@ export type AuthStatus =
   | 'unauthenticated'
   | 'authenticated'
   | 'offline_logout_locked';
+
+export const PENDING_LOGOUT_STORAGE_KEY = 'dawam_v2_pending_logout';
 
 export interface AppProps {
   injectedApi?: DawamApi;
@@ -48,6 +55,41 @@ function defaultApiOrigin(): string {
   return 'http://127.0.0.1:5174';
 }
 
+function setPendingLogoutMarker(): boolean {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(PENDING_LOGOUT_STORAGE_KEY, '1');
+      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === '1';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function hasPendingLogoutMarker(): boolean {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === '1';
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function clearPendingLogoutMarker(): boolean {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(PENDING_LOGOUT_STORAGE_KEY);
+      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === null;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
@@ -56,6 +98,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const resolvedOrigin = useMemo(() => apiOrigin ?? defaultApiOrigin(), [apiOrigin]);
   const outbox = useMemo(() => injectedOutbox ?? new IndexedDbOutbox(), [injectedOutbox]);
   const api: DawamApi = useMemo(() => injectedApi ?? new HttpDawamApi(''), [injectedApi]);
+
+  const sessionGenRef = useRef<number>(0);
 
   const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
   const [sessionActor, setSessionActor] = useState<BootstrapActor | null>(null);
@@ -96,14 +140,26 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     setStatusNotice(null);
   }, []);
 
+  const bumpSessionGeneration = useCallback(
+    (options: { clearApiSession?: boolean } = {}): number => {
+      sessionGenRef.current += 1;
+      if (options.clearApiSession !== false) {
+        api.advanceSessionGeneration?.();
+      }
+      return sessionGenRef.current;
+    },
+    [api],
+  );
+
   const clearSensitiveMemoryState = useCallback(() => {
-    api.clearSession?.();
+    bumpSessionGeneration({ clearApiSession: true });
     clearUiMemoryState();
-  }, [api, clearUiMemoryState]);
+  }, [bumpSessionGeneration, clearUiMemoryState]);
 
   const handleAuthFailure = useCallback(
     (message = 'انتهت صلاحية الجلسة أو يلزم إعادة المصادقة للمتابعة.') => {
       clearSensitiveMemoryState();
+      setAuthBusy(false);
       setAuthStatus('unauthenticated');
       setLoginNotice(null);
       setLoginError({
@@ -115,20 +171,25 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   );
 
   const refreshOutbox = useCallback(
-    async (scopeOverride?: OutboxScope | null) => {
+    async (scopeOverride?: OutboxScope | null, expectedGen?: number) => {
+      const gen = expectedGen ?? sessionGenRef.current;
       const targetScope = scopeOverride ?? currentScope;
       if (!targetScope) {
-        setOutboxItems([]);
+        if (gen === sessionGenRef.current) {
+          setOutboxItems([]);
+        }
         return;
       }
       const items = await outbox.list(targetScope);
+      if (gen !== sessionGenRef.current) return;
       setOutboxItems(items);
     },
     [outbox, currentScope],
   );
 
   const loadProtectedData = useCallback(
-    async (actorOverride?: BootstrapActor) => {
+    async (actorOverride?: BootstrapActor, expectedGen?: number) => {
+      const gen = expectedGen ?? sessionGenRef.current;
       const activeActor = actorOverride ?? sessionActor;
       if (!activeActor) return;
 
@@ -136,6 +197,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       setApiError(null);
       try {
         const boot = await api.bootstrap();
+        if (gen !== sessionGenRef.current) return;
+
         setBootstrap(boot);
 
         const role = boot.actor.role;
@@ -160,10 +223,12 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
               ? api.payrollPreview(targetEmpId, payrollMonth)
               : Promise.resolve(null),
           ]);
+          if (gen !== sessionGenRef.current) return;
           setEvents(attRes.events);
           setPayroll(payRes);
         }
       } catch (err) {
+        if (gen !== sessionGenRef.current) return;
         if (isAuthFailureError(err)) {
           handleAuthFailure();
           return;
@@ -173,13 +238,16 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         setEvents([]);
         setPayroll(null);
       } finally {
-        setLoadingData(false);
+        if (gen === sessionGenRef.current) {
+          setLoadingData(false);
+        }
       }
     },
     [api, sessionActor, payrollEmployeeId, payrollMonth, handleAuthFailure],
   );
 
   const refreshPayrollOnly = useCallback(async () => {
+    const gen = sessionGenRef.current;
     if (!sessionActor || !bootstrap || bootstrap.actor.role === 'kiosk') return;
     const targetId =
       bootstrap.actor.role === 'employee'
@@ -191,27 +259,38 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     setApiError(null);
     try {
       const payRes = await api.payrollPreview(targetId, payrollMonth);
+      if (gen !== sessionGenRef.current) return;
       setPayroll(payRes);
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       if (isAuthFailureError(err)) {
         handleAuthFailure();
         return;
       }
       setApiError(formatApiError(err));
     } finally {
-      setLoadingData(false);
+      if (gen === sessionGenRef.current) {
+        setLoadingData(false);
+      }
     }
   }, [api, sessionActor, bootstrap, payrollEmployeeId, payrollMonth, handleAuthFailure]);
 
   const verifyAndFlushOutbox = useCallback(
-    async (actorToVerify: BootstrapActor, options?: { assumeOnline?: boolean }) => {
+    async (
+      actorToVerify: BootstrapActor,
+      options?: { assumeOnline?: boolean; expectedGen?: number },
+    ) => {
+      const gen = options?.expectedGen ?? sessionGenRef.current;
       const onlineNow =
         options?.assumeOnline ??
         (typeof navigator !== 'undefined' ? navigator.onLine : isOnline);
       if (!onlineNow) return;
+
       setSyncingOutbox(true);
       try {
         const meRes = await api.me();
+        if (gen !== sessionGenRef.current) return;
+
         const verifiedScope: OutboxScope = {
           companyId: meRes.actor.companyId,
           actorId: meRes.actor.id,
@@ -222,17 +301,26 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           meRes.actor.id !== actorToVerify.id ||
           meRes.actor.companyId !== actorToVerify.companyId
         ) {
-          // Session switched on the server; clear old view and never replay prior user's outbox.
+          // Session switched on the server; advance generation, clear old view, and never replay prior user's outbox.
+          const switchedGen = bumpSessionGeneration({ clearApiSession: false });
           clearUiMemoryState();
           setSessionActor(meRes.actor);
-          await refreshOutbox(verifiedScope);
-          await loadProtectedData(meRes.actor);
+          await refreshOutbox(verifiedScope, switchedGen);
+          if (switchedGen !== sessionGenRef.current) return;
+          await loadProtectedData(meRes.actor, switchedGen);
+          if (switchedGen !== sessionGenRef.current) return;
           setStatusNotice('تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.');
           return;
         }
 
-        const summary = await outbox.flushPending(api, verifiedScope, { includeFailed: true });
-        await refreshOutbox(verifiedScope);
+        const summary = await outbox.flushPending(api, verifiedScope, {
+          includeFailed: true,
+          shouldContinue: () => gen === sessionGenRef.current,
+        });
+        if (gen !== sessionGenRef.current || summary.cancelled) return;
+
+        await refreshOutbox(verifiedScope, gen);
+        if (gen !== sessionGenRef.current) return;
 
         if (summary.haltedAuth) {
           handleAuthFailure('توقفت المزامنة لأن الجلسة تتطلب إعادة تسجيل الدخول.');
@@ -245,23 +333,27 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           );
         }
         if (summary.synced > 0) {
-          await loadProtectedData(meRes.actor);
+          await loadProtectedData(meRes.actor, gen);
         }
       } catch (err) {
+        if (gen !== sessionGenRef.current) return;
         if (isAuthFailureError(err)) {
           handleAuthFailure();
           return;
         }
         setStatusNotice(`تعذر التحقق من الجلسة للمزامنة: ${formatApiError(err)}`);
       } finally {
-        setSyncingOutbox(false);
+        if (gen === sessionGenRef.current) {
+          setSyncingOutbox(false);
+        }
       }
     },
     [
       isOnline,
       api,
       resolvedOrigin,
-      clearSensitiveMemoryState,
+      bumpSessionGeneration,
+      clearUiMemoryState,
       refreshOutbox,
       loadProtectedData,
       handleAuthFailure,
@@ -270,11 +362,18 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   );
 
   const checkInitialSession = useCallback(async () => {
-    setAuthStatus('checking');
+    const gen = bumpSessionGeneration({ clearApiSession: false });
+    clearUiMemoryState();
     setLoginError(null);
 
+    if (hasPendingLogoutMarker()) {
+      setAuthStatus('offline_logout_locked');
+      return;
+    }
+
+    setAuthStatus('checking');
+
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      clearSensitiveMemoryState();
       setAuthStatus('unauthenticated');
       setLoginError({
         kind: 'offline_cold_load',
@@ -286,6 +385,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
 
     try {
       const meRes = await api.me();
+      if (gen !== sessionGenRef.current) return;
       setSessionActor(meRes.actor);
       setAuthStatus('authenticated');
       const scope: OutboxScope = {
@@ -293,9 +393,11 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         actorId: meRes.actor.id,
         apiOrigin: resolvedOrigin,
       };
-      await refreshOutbox(scope);
-      await loadProtectedData(meRes.actor);
+      await refreshOutbox(scope, gen);
+      if (gen !== sessionGenRef.current) return;
+      await loadProtectedData(meRes.actor, gen);
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       clearSensitiveMemoryState();
       setAuthStatus('unauthenticated');
       if (isAuthFailureError(err)) {
@@ -312,7 +414,15 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         });
       }
     }
-  }, [api, clearSensitiveMemoryState, resolvedOrigin, refreshOutbox, loadProtectedData]);
+  }, [
+    api,
+    bumpSessionGeneration,
+    clearUiMemoryState,
+    clearSensitiveMemoryState,
+    resolvedOrigin,
+    refreshOutbox,
+    loadProtectedData,
+  ]);
 
   useEffect(() => {
     void checkInitialSession();
@@ -347,12 +457,16 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       return;
     }
 
+    const gen = bumpSessionGeneration({ clearApiSession: true });
+    clearUiMemoryState();
     setAuthBusy(true);
     setLoginError(null);
     setLoginNotice(null);
+
     try {
       const res = await api.login({ username, password });
-      clearUiMemoryState();
+      if (gen !== sessionGenRef.current) return;
+
       setSessionActor(res.actor);
       setAuthStatus('authenticated');
 
@@ -361,15 +475,20 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         actorId: res.actor.id,
         apiOrigin: resolvedOrigin,
       };
-      await refreshOutbox(scope);
-      await loadProtectedData(res.actor);
+      await refreshOutbox(scope, gen);
+      if (gen !== sessionGenRef.current) return;
 
-      // Flush any pending items belonging strictly to this verified principal.
+      await loadProtectedData(res.actor, gen);
+      if (gen !== sessionGenRef.current) return;
+
       const pending = await outbox.list(scope);
-      if (pending.some((i) => i.status === 'pending' || i.status === 'failed')) {
-        await verifyAndFlushOutbox(res.actor);
+      if (gen !== sessionGenRef.current) return;
+
+      if (pending.some((i) => i.status === 'pending' || i.status === 'failed' || i.status === 'syncing')) {
+        await verifyAndFlushOutbox(res.actor, { expectedGen: gen });
       }
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       if (err instanceof ApiClientError) {
         if (err.status === 429 || err.code === 'AUTH_RATE_LIMIT') {
           setLoginError({
@@ -394,15 +513,20 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         });
       }
     } finally {
-      setAuthBusy(false);
+      if (gen === sessionGenRef.current) {
+        setAuthBusy(false);
+      }
     }
   }
 
   async function handleLogout() {
+    // Persist non-sensitive pending-logout marker BEFORE attempting logout.
+    setPendingLogoutMarker();
+    // Advance React session generation to cancel in-flight ops, while retaining CSRF until logout attempt.
+    const gen = bumpSessionGeneration({ clearApiSession: false });
+    clearUiMemoryState();
     setAuthBusy(true);
     setOfflineLogoutError(null);
-    // Clear displayed sensitive state, CSRF, and in-memory auth immediately.
-    clearSensitiveMemoryState();
 
     if (!isOnline) {
       setAuthStatus('offline_logout_locked');
@@ -412,11 +536,26 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
 
     try {
       await api.logout();
+      if (gen !== sessionGenRef.current) return;
+      if (!clearPendingLogoutMarker()) {
+        setAuthStatus('offline_logout_locked');
+        setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
+        return;
+      }
+      api.advanceSessionGeneration?.();
       setAuthStatus('unauthenticated');
       setLoginError(null);
       setLoginNotice('تم تسجيل الخروج وإلغاء الجلسة على الخادم بنجاح.');
     } catch (err) {
-      if (isAuthFailureError(err)) {
+      if (gen !== sessionGenRef.current) return;
+      // Only HTTP 401 proves the session is already gone on the server; CSRF_INVALID (403) does NOT.
+      if (isSessionRevokedError(err)) {
+        if (!clearPendingLogoutMarker()) {
+          setAuthStatus('offline_logout_locked');
+          setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
+          return;
+        }
+        api.advanceSessionGeneration?.();
         setAuthStatus('unauthenticated');
         setLoginError(null);
         setLoginNotice('تم إنهاء الجلسة المحلية.');
@@ -425,11 +564,14 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         setOfflineLogoutError(formatApiError(err));
       }
     } finally {
-      setAuthBusy(false);
+      if (gen === sessionGenRef.current) {
+        setAuthBusy(false);
+      }
     }
   }
 
   async function handleCompleteOfflineLogout() {
+    const gen = sessionGenRef.current;
     setAuthBusy(true);
     setOfflineLogoutError(null);
     if (!isOnline) {
@@ -439,14 +581,30 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     }
 
     try {
+      // Verify current session and obtain fresh CSRF token before attempting revocation.
+      await api.me();
+      if (gen !== sessionGenRef.current) return;
       await api.logout();
+      if (gen !== sessionGenRef.current) return;
+
+      if (!clearPendingLogoutMarker()) {
+        setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
+        return;
+      }
       clearSensitiveMemoryState();
+      setAuthBusy(false);
       setAuthStatus('unauthenticated');
       setLoginError(null);
       setLoginNotice('تم تأكيد إلغاء الجلسة على الخادم. يمكنك تسجيل الدخول الآن.');
     } catch (err) {
-      if (isAuthFailureError(err)) {
+      if (gen !== sessionGenRef.current) return;
+      if (isSessionRevokedError(err)) {
+        if (!clearPendingLogoutMarker()) {
+          setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
+          return;
+        }
         clearSensitiveMemoryState();
+        setAuthBusy(false);
         setAuthStatus('unauthenticated');
         setLoginError(null);
         setLoginNotice('انتهت الجلسة على الخادم بالفعل. يمكنك تسجيل الدخول الآن.');
@@ -454,11 +612,14 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         setOfflineLogoutError(formatApiError(err));
       }
     } finally {
-      setAuthBusy(false);
+      if (gen === sessionGenRef.current) {
+        setAuthBusy(false);
+      }
     }
   }
 
   async function handleSubmitPunch(submission: PunchSubmission) {
+    const gen = sessionGenRef.current;
     if (authStatus !== 'authenticated' || !currentScope || !sessionActor) {
       handleAuthFailure('يجب تسجيل الدخول أولاً قبل تسجيل الحضور.');
       return;
@@ -477,7 +638,10 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       source: submission.source,
       verification: submission.verification,
     });
-    await refreshOutbox(currentScope);
+    if (gen !== sessionGenRef.current) return;
+
+    await refreshOutbox(currentScope, gen);
+    if (gen !== sessionGenRef.current) return;
 
     if (!isOnline) {
       setStatusNotice('المتصفح غير متصل: تم حفظ الحدث محلياً في IndexedDB وسيُرسل عند عودة الاتصال.');
@@ -486,17 +650,22 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
 
     setSyncingOutbox(true);
     try {
-      const { record: sent, authFailure } = await outbox.sendItem(
+      const { record: sent, authFailure, cancelled } = await outbox.sendItem(
         record.clientEventId,
         api,
         currentScope,
+        { shouldContinue: () => gen === sessionGenRef.current },
       );
+      if (cancelled || gen !== sessionGenRef.current) return;
+
       if (authFailure) {
         handleAuthFailure('انتهت الجلسة أو رمز CSRF أثناء الإرسال. يرجى إعادة تسجيل الدخول.');
         return;
       }
 
-      await refreshOutbox(currentScope);
+      await refreshOutbox(currentScope, gen);
+      if (gen !== sessionGenRef.current) return;
+
       if (sent?.status === 'synced') {
         setStatusNotice(
           sent.serverStatus === 'REVIEW'
@@ -504,7 +673,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
             : 'تم تسجيل الحدث بنجاح على الخادم (ACCEPTED).',
         );
         if (sessionActor.role !== 'kiosk') {
-          await loadProtectedData(sessionActor);
+          await loadProtectedData(sessionActor, gen);
         }
       } else if (sent?.status === 'conflict') {
         setStatusNotice('تعارض (409): معرف الحدث مستخدم بحمولة مختلفة.');
@@ -518,11 +687,14 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         );
       }
     } finally {
-      setSyncingOutbox(false);
+      if (gen === sessionGenRef.current) {
+        setSyncingOutbox(false);
+      }
     }
   }
 
   async function handleRetryItem(clientEventId: string) {
+    const gen = sessionGenRef.current;
     if (!currentScope || !sessionActor) return;
     if (!isOnline) {
       setStatusNotice('المتصفح غير متصل بالشبكة حالياً.');
@@ -533,52 +705,70 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     setStatusNotice(null);
     try {
       const meRes = await api.me();
+      if (gen !== sessionGenRef.current) return;
+
       if (
         meRes.actor.id !== sessionActor.id ||
         meRes.actor.companyId !== sessionActor.companyId
       ) {
-        clearSensitiveMemoryState();
+        const switchedGen = bumpSessionGeneration({ clearApiSession: false });
+        clearUiMemoryState();
         setSessionActor(meRes.actor);
-        await refreshOutbox({
-          companyId: meRes.actor.companyId,
-          actorId: meRes.actor.id,
-          apiOrigin: resolvedOrigin,
-        });
-        await loadProtectedData(meRes.actor);
+        await refreshOutbox(
+          {
+            companyId: meRes.actor.companyId,
+            actorId: meRes.actor.id,
+            apiOrigin: resolvedOrigin,
+          },
+          switchedGen,
+        );
+        if (switchedGen !== sessionGenRef.current) return;
+        await loadProtectedData(meRes.actor, switchedGen);
         return;
       }
 
-      const { record: sent, authFailure } = await outbox.sendItem(
+      const { record: sent, authFailure, cancelled } = await outbox.sendItem(
         clientEventId,
         api,
         currentScope,
+        { shouldContinue: () => gen === sessionGenRef.current },
       );
+      if (cancelled || gen !== sessionGenRef.current) return;
+
       if (authFailure) {
         handleAuthFailure('تتطلب إعادة المحاولة تسجيل الدخول مجدداً.');
         return;
       }
-      await refreshOutbox(currentScope);
+      await refreshOutbox(currentScope, gen);
+      if (gen !== sessionGenRef.current) return;
+
       if (sent?.status === 'synced') {
         setStatusNotice('نجحت إعادة المحاولة وتمت مزامنة الحدث.');
-        await loadProtectedData(sessionActor);
+        await loadProtectedData(sessionActor, gen);
       } else if (sent?.lastError) {
         setStatusNotice(`تعذرت إعادة المحاولة: ${sent.lastError}`);
       }
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       if (isAuthFailureError(err)) {
         handleAuthFailure();
         return;
       }
       setStatusNotice(`تعذرت إعادة المحاولة: ${formatApiError(err)}`);
     } finally {
-      setSyncingOutbox(false);
+      if (gen === sessionGenRef.current) {
+        setSyncingOutbox(false);
+      }
     }
   }
 
   async function handleClearSynced() {
+    const gen = sessionGenRef.current;
     if (!currentScope) return;
     const removed = await outbox.clearSynced(currentScope);
-    await refreshOutbox(currentScope);
+    if (gen !== sessionGenRef.current) return;
+    await refreshOutbox(currentScope, gen);
+    if (gen !== sessionGenRef.current) return;
     setStatusNotice(`تم تنظيف ${removed} حدث متزامن من القائمة المحلية.`);
   }
 
