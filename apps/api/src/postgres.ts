@@ -1,3 +1,7 @@
+import type { AuthRepository, Credentials, NewSession, Principal, Session } from './auth.ts';
+import type { SeedAccount } from './fixtures.ts';
+import type { PasswordVerifier } from './password.ts';
+
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
@@ -39,23 +43,40 @@ async function transaction<T>(pool: Pool, run: (client: PoolClient) => Promise<T
 }
 
 export function createDemoPool(connectionString: string | undefined, test = false): Pool {
-  const url = connectionString ? new URL(connectionString) : undefined;
-  const database = test ? /^\/dawam_demo_test(?:_[a-z0-9]+)?$/ : /^\/dawam_demo(?:_[a-z0-9]+)*$/;
-  if (
-    !url || !['postgres:', 'postgresql:'].includes(url.protocol) ||
-    !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
-    !database.test(url.pathname) || url.search || url.hash
-  ) {
-    throw new Error('Use a loopback PostgreSQL URL for a dedicated dawam_demo database without URL options.');
+  let url: URL | undefined;
+  try {
+    if (connectionString) url = new URL(connectionString);
+  } catch {
+    // URL parser errors can contain the entire connection string.
   }
-  return new pg.Pool({ connectionString, connectionTimeoutMillis: 3_000, max: 5 });
+  const database = test ? /^\/dawam_demo_test_[a-zA-Z0-9]+$/ : /^\/dawam_demo_auth$/;
+  if (
+    !url || !connectionString || !['postgres:', 'postgresql:'].includes(url.protocol) ||
+    !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
+    !database.test(url.pathname) || /[?#]/.test(connectionString)
+  ) {
+    throw new Error('Use an approved dedicated loopback PostgreSQL database without URL options.');
+  }
+  try {
+    const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: 3_000, max: 5 });
+    pool.on('error', () => console.error('Local V2 PostgreSQL connection failed.'));
+    return pool;
+  } catch {
+    throw new Error('Local V2 PostgreSQL configuration is invalid.');
+  }
+}
+
+export async function assertAuthSchema(pool: Pool): Promise<void> {
+  await pool.query('SELECT a.username, s.token_digest FROM dawam_demo.auth_accounts a CROSS JOIN dawam_demo.auth_sessions s LIMIT 0');
 }
 
 export async function migrateDemoDatabase(pool: Pool): Promise<void> {
   const migration = await readFile(new URL('../migrations/001_demo.sql', import.meta.url), 'utf8');
+  const authMigration = await readFile(new URL('../migrations/002_auth.sql', import.meta.url), 'utf8');
   await transaction(pool, async (client) => {
     await client.query('SELECT pg_advisory_xact_lock(118005713)');
     await client.query(migration);
+    await client.query(authMigration);
     for (const tenant of tenants) {
       await client.query('INSERT INTO dawam_demo.companies (id) VALUES ($1) ON CONFLICT DO NOTHING', [tenant.id]);
       await client.query(
@@ -127,5 +148,134 @@ export class PostgresRepository implements AttendanceRepository {
       );
       return event;
     });
+  }
+}
+
+type PrincipalRow = {
+  id: string;
+  role: Principal['role'];
+  companyId: string;
+  branchId: string;
+  branchName: string;
+  branchCompany: string;
+  employeeId: string | null;
+  matchingEmployee: string | null;
+  employeeCompany: string;
+  employeeBranch: string;
+};
+
+type PasswordRow = PrincipalRow & { enabled: boolean; version: number; salt: Buffer; verifier: Buffer };
+type SessionRow = PrincipalRow & { nonce: Buffer };
+
+const principalColumns =
+  'a.username AS id, a.role, a.company_id AS "companyId", b.id AS "branchId", b.name AS "branchName", ' +
+  'b.company_id AS "branchCompany", a.employee_id AS "employeeId", e.id AS "matchingEmployee", ' +
+  'e.company_id AS "employeeCompany", e.branch_id AS "employeeBranch"';
+const principalJoins =
+  ' JOIN dawam_demo.branches b ON (b.company_id, b.id) = (a.company_id, a.branch_id)' +
+  ' LEFT JOIN dawam_demo.employees e ON (e.company_id, e.branch_id, e.id) = (a.company_id, a.branch_id, a.employee_id)';
+const sessionActive =
+  "s.expires_at > statement_timestamp() AND s.last_seen_at > statement_timestamp() - interval '30 minutes'";
+const credentialLookup =
+  'SELECT ' + principalColumns +
+  ', a.enabled, a.password_version AS version, a.password_salt AS salt, a.password_verifier AS verifier' +
+  ' FROM dawam_demo.auth_accounts a' + principalJoins + ' WHERE a.username = $1';
+
+function toPrincipal(row: PrincipalRow): Principal {
+  return {
+    id: row.id, role: row.role, companyId: row.companyId, employeeId: row.employeeId,
+    branch: { id: row.branchId, name: row.branchName, companyId: row.branchCompany },
+    employee: row.matchingEmployee === null ? null : {
+      id: row.matchingEmployee, companyId: row.employeeCompany, branchId: row.employeeBranch,
+    },
+  };
+}
+
+function toSession(row: SessionRow | undefined): Session | undefined {
+  return row && { principal: toPrincipal(row), nonce: row.nonce };
+}
+
+export class PostgresAuthRepository implements AuthRepository {
+  private readonly pool: Pool;
+
+  constructor(pool: Pool) {
+    this.pool = pool;
+  }
+
+  async insertAccount(account: SeedAccount, password: PasswordVerifier): Promise<boolean> {
+    const result = await this.pool.query(
+      'INSERT INTO dawam_demo.auth_accounts ' +
+      '(username, role, company_id, branch_id, employee_id, password_version, password_salt, password_verifier) ' +
+      'VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (username) DO NOTHING',
+      [account.id, account.role, account.companyId, account.branchId, account.employeeId ?? null,
+        password.version, password.salt, password.verifier],
+    );
+    return result.rowCount === 1;
+  }
+
+  async findCredentials(username: string): Promise<Credentials | undefined> {
+    const { rows: [row] } = await this.pool.query<PasswordRow>(credentialLookup, [username]);
+    if (!row) return undefined;
+    return {
+      principal: toPrincipal(row), enabled: row.enabled,
+      password: { version: row.version, salt: row.salt, verifier: row.verifier },
+    };
+  }
+
+  async issueSession(credentials: Credentials, session: NewSession): Promise<Principal | undefined> {
+    return transaction(this.pool, async (client) => {
+      // Like account disable, lock the account before taking session row locks.
+      const { rows: [row] } = await client.query<PasswordRow>(
+        credentialLookup + ' FOR UPDATE OF a', [credentials.principal.id],
+      );
+      if (!row?.enabled || row.version !== credentials.password.version ||
+          !row.salt.equals(credentials.password.salt) || !row.verifier.equals(credentials.password.verifier)) {
+        return undefined;
+      }
+
+      if (session.previous) {
+        await client.query('DELETE FROM dawam_demo.auth_sessions WHERE token_digest = $1', [session.previous]);
+      }
+      await client.query(
+        'DELETE FROM dawam_demo.auth_sessions WHERE token_digest IN (' +
+        'SELECT token_digest FROM dawam_demo.auth_sessions WHERE expires_at <= statement_timestamp() ' +
+        'ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)',
+      );
+      await client.query(
+        'INSERT INTO dawam_demo.auth_sessions (token_digest, username, csrf_nonce, created_at, last_seen_at, expires_at) ' +
+        "VALUES ($1, $2, $3, statement_timestamp(), statement_timestamp(), statement_timestamp() + interval '8 hours')",
+        [session.digest, row.id, session.nonce],
+      );
+      return toPrincipal(row);
+    });
+  }
+
+  async findSession(digest: Buffer): Promise<Session | undefined> {
+    const result = await this.pool.query<SessionRow>(
+      'SELECT ' + principalColumns + ', s.csrf_nonce AS nonce FROM dawam_demo.auth_sessions s' +
+      ' JOIN dawam_demo.auth_accounts a ON a.username = s.username' + principalJoins +
+      ' WHERE s.token_digest = $1 AND a.enabled AND ' + sessionActive, [digest],
+    );
+    return toSession(result.rows[0]);
+  }
+
+  async touchSession(digest: Buffer): Promise<Session | undefined> {
+    const result = await this.pool.query<SessionRow>(
+      'WITH touched AS (' +
+      'UPDATE dawam_demo.auth_sessions s SET last_seen_at = GREATEST(s.last_seen_at, statement_timestamp()) ' +
+      'FROM dawam_demo.auth_accounts a WHERE a.username = s.username AND a.enabled AND s.token_digest = $1 AND ' +
+      sessionActive + ' RETURNING s.username, s.csrf_nonce)' +
+      ' SELECT ' + principalColumns + ', s.csrf_nonce AS nonce FROM touched s' +
+      ' JOIN dawam_demo.auth_accounts a ON a.username = s.username' + principalJoins, [digest],
+    );
+    return toSession(result.rows[0]);
+  }
+
+  async revokeSession(digest: Buffer): Promise<boolean> {
+    const result = await this.pool.query(
+      'DELETE FROM dawam_demo.auth_sessions s USING dawam_demo.auth_accounts a ' +
+      'WHERE a.username = s.username AND a.enabled AND s.token_digest = $1 AND ' + sessionActive, [digest],
+    );
+    return result.rowCount === 1;
   }
 }

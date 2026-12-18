@@ -1,9 +1,9 @@
-# Dawam synthetic demo API
+# Dawam synthetic V2 API
 
-V1-001 implements the [V1-000 API contract](https://github.com/muntadherjalal/SaaS/issues/6) in an independent Node.js, TypeScript, and Fastify package. Use Node.js 22.18 or later and npm. Run these commands from `apps/api`.
+The V2 API uses server-side PostgreSQL sessions and is limited to the local synthetic pilot. Run the commands below from `apps/api` with Node.js 22.18 or later. Install only the locked dependencies with the owner's approval.
 
-```sh
-npm ci
+```powershell
+npm ci --ignore-scripts --no-audit --no-fund
 npm run typecheck
 npm run build
 npm test
@@ -11,44 +11,34 @@ npm test
 
 ## Run locally
 
-The entry point requires `DAWAM_DEMO=synthetic` and refuses startup when `NODE_ENV=production`. It binds to `127.0.0.1` on `PORT` (default `3001`). The Vite origins `http://localhost:5173` and `http://127.0.0.1:5173` are allowed by default. Use `DAWAM_WEB_ORIGIN` for an additional exact loopback HTTP origin.
+Use the existing, owner-configured loopback PostgreSQL database `dawam_demo_auth`. Make its connection URL available as `DATABASE_URL` in the local process environment without printing it. Startup, migration, and seeding require `DAWAM_DEMO=synthetic` and refuse production mode. The API uses PostgreSQL and binds to `127.0.0.1:3002`. The browser uses `http://127.0.0.1:5174` through the Vite proxy.
 
-```sh
-DAWAM_DEMO=synthetic DAWAM_STORAGE=memory npm start
-curl http://127.0.0.1:3001/health
-curl -H 'X-Dawam-Demo-Actor: employee-1' http://127.0.0.1:3001/api/v1/demo/bootstrap
+```powershell
+$env:DAWAM_DEMO = 'synthetic'
+npm run db:migrate
+npm run auth:seed -- employee-1
+npm start
 ```
 
-The memory adapter is a volatile demo and loses its records at restart. Select PostgreSQL explicitly for durable local storage. Use an existing loopback PostgreSQL server and a dedicated, empty synthetic database named `dawam_demo`. The local role needs permission to create and write the `dawam_demo` schema. Configure database authentication locally and keep credentials out of Git.
+Before each seed command, supply the owner-set `DAWAM_AUTH_SEED_PASSWORD` through the local process environment. Use a strong password of 15–128 characters. Remove the password from the environment after seeding. The seed accepts one username and fails if that account already exists. Available accounts are `admin`, `accountant`, `employee-1`, `employee-2`, and `kiosk` in company 1, and `admin-2` and `employee-3` in company 2.
 
-```sh
-createdb -h 127.0.0.1 dawam_demo
-export DATABASE_URL=postgresql://127.0.0.1:5432/dawam_demo
-DAWAM_DEMO=synthetic npm run db:migrate
-DAWAM_DEMO=synthetic DAWAM_STORAGE=postgres npm start
-```
-
-Adjust the loopback port and local role for your installation. The migration is repeatable and seeds two synthetic tenants. PostgreSQL startup fails if the database is unavailable or the schema is missing. The API never falls back to memory after a PostgreSQL error.
-
-To exercise the PostgreSQL tests, create a fresh database named `dawam_demo_test` or `dawam_demo_test_<suffix>` on a loopback server. The test applies the migration and leaves synthetic records in that disposable database. Use a fresh database for each run.
-
-```sh
-createdb -h 127.0.0.1 dawam_demo_test
-DAWAM_TEST_DATABASE_URL=postgresql://127.0.0.1:5432/dawam_demo_test npm test
-```
+Migration applies the existing synthetic attendance schema and adds account and session tables. It populates synthetic companies, branches, and employees. Account creation is explicit. Use V2's dedicated database and ports throughout this procedure.
 
 ## Contract behavior
 
-- `GET /health` is available without an actor header. Other routes use `X-Dawam-Demo-Actor` with `admin`, `accountant`, `employee-1`, `employee-2`, or `kiosk`. This header selects a synthetic identity for the local demo. The second tenant supplies repository and authorization test data.
-- `GET /api/v1/demo/bootstrap` returns the scoped branch and a minimal employee directory. Employees see their own entry. Admins and accountants read tenant attendance and payroll. Kiosk can capture for an employee in its configured branch, and its read access is limited to bootstrap. Employees capture their own `PHONE` events and read their own attendance and payroll. Kiosk capture uses `KIOSK`.
-- `POST /api/v1/attendance/events` accepts ISO UTC timestamps ending in `Z` with optional millisecond precision. It preserves the submitted timestamp and capture fields. The idempotency key is scoped to the tenant. An identical retry, including a retry of a review event, returns the original record. A changed authorized payload under the same key returns 409. Simultaneous PostgreSQL capture operations serialize within a tenant.
-- `GET /api/v1/attendance` lists visible events by occurrence time. The capture sequence accepts alternating IN/OUT events strictly after the latest accepted punch. Unmatched, duplicate check-in, equal-time, and late events are retained as `REVIEW` and do not change the accepted sequence. `ACCEPTED` indicates an accepted synthetic record.
-- `GET /api/v1/payroll/preview` uses a UTC calendar month. Employee 1 has a fixed monthly example of 750,000 IQD. Employee 2 has an hourly example of 4,501 IQD. The preview counts only paired, accepted intervals and clips them to the selected month. It sums their durations, floors once to whole worked minutes, and rounds hourly pay to the nearest whole IQD (half up). Adjustments are explicitly zero, with no deductions. Review punches and an open check-in affecting the month are excluded and reported as warnings.
+- `GET /health` is public. `POST /api/v1/auth/login` takes JSON credentials and returns the current actor and CSRF token along with the session cookie. `GET /api/v1/auth/me` returns the current actor and CSRF token for an active session. `POST /api/v1/auth/logout` revokes the session and expires the cookie.
+- Login, logout, and attendance capture require the exact origin `http://127.0.0.1:5174`. Logout and attendance capture require `X-Dawam-CSRF`. Login and capture require JSON. API responses use `Cache-Control: no-store`.
+- `dawam_session` is host-only, HttpOnly, and SameSite=Strict with Path=/. Session validation enforces eight hours absolute and 30 minutes idle. Login replaces the presented session. Disabling an account revokes all its sessions in the same database transaction. Independently established sessions can coexist. Requests already authorized before revocation may finish.
+- Bootstrap returns the scoped branch and minimal employee directory. Admins and accountants read company attendance and payroll. Kiosks capture `KIOSK` events with `DEMO_PIN` within their configured branch. Employees capture their own `PHONE` events with `DEMO_QR` and read their own attendance and payroll.
+- Capture preserves the submitted event, enforces the tenant-local client event ID, and returns the original record for an identical authorized retry. A changed payload under the same ID returns 409. Unmatched, duplicate, equal-time, and late punches are retained as `REVIEW`.
+- Payroll previews use UTC calendar months and paired accepted intervals, with whole worked minutes and whole-IQD rounding. Open and review punches are excluded from calculations and reported when relevant.
 
-## Verification and gaps
+## Verification and V2-003 handoff
 
-- Cloud Node.js 24.22.3 and npm 11.19.1. A clean `npm ci`, `npm run typecheck`, and `npm run build` passed.
-- `npm test` passed all nine tests with `DAWAM_TEST_DATABASE_URL` set to disposable loopback PostgreSQL 18.7. Coverage includes tenant and role boundaries, malformed input, exact retries, concurrent capture, database constraints, overnight pairing, and monthly and hourly previews.
-- The compiled migration and local HTTP smoke checks passed. The compiled entry point refused production mode, both adapters answered on loopback, and the PostgreSQL adapter retained a synthetic event after API restart.
+The independent pre-implementation review passed. The ChatGPT Project Coordinator approved the revised F01–F06 plan before implementation. V2-003 owns implementation review and joint V2 browser/proxy verification.
 
-The prototype uses synthetic identity and payroll policies. Real authentication, presence verification, review resolution, production policies, and financial compliance remain outside the prototype. The API enforces tenant scope in its application queries and composite foreign keys. Production database row-level security, retention, and load testing remain undecided. The frontend outbox and cross-branch browser integration still require the joint V1-000 review.
+V2-001 delivery checks on Windows with Node.js 24.15.0 passed typecheck and build. The API test run had 22 passes, zero failures, and one skip. PostgreSQL migration, constraints, revocation, and restart coverage was skipped because the fresh disposable test URL was unset.
+
+`npm test` runs HTTP and business regressions using test-only repositories and runs PostgreSQL coverage when `DAWAM_TEST_DATABASE_URL` is available. For PostgreSQL verification, an owner-authorized, fresh disposable database named `dawam_demo_test_auth` or `dawam_demo_test_<alphanumeric suffix>` is required. The test suite leaves synthetic rows in that database. Use a fresh database for each run. The suite reports a skip when no test URL is provided.
+
+Cookies are scoped by host and path and can be sent to another service on the same host at a different TCP port. V2-003 should verify the approved V2 hosts and Origin checks using only the V2 environment. The cookie omits Secure for the approved loopback HTTP pilot. An eventual HTTPS design requires Secure. Single-process login limits reset on process restart. A kiosk login establishes a synthetic device-account identity, and DEMO PIN/QR do not verify presence. MFA, reset, registration, device enrollment, and production deployment are outside this pilot.

@@ -1,15 +1,16 @@
-import cors from '@fastify/cors';
 import Fastify from 'fastify';
 import type { FastifyRequest } from 'fastify';
+import { AuthService, cookieAttributes, cookieName, cookieToken, publicActor } from './auth.ts';
+import type { AuthenticatedSession, AuthRepository, Principal } from './auth.ts';
+import { apiHost, apiPort, browserOrigin } from './config.ts';
 import { ApiError, calculatePayroll, parseOccurredAt } from './domain.ts';
 import type { EventInput } from './domain.ts';
-import { getDemoActor, getDemoTenant } from './fixtures.ts';
-import type { Actor, Employee } from './fixtures.ts';
+import type { Employee } from './fixtures.ts';
 import type { AttendanceRepository } from './repository.ts';
 
 declare module 'fastify' {
   interface FastifyRequest {
-    demoActor: Actor;
+    authSession: AuthenticatedSession | null;
   }
 }
 
@@ -36,45 +37,66 @@ const monthQuery = {
     month: { type: 'string', pattern: '^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])$' },
   },
 };
+type LoginBody = { username: string; password: string };
+const loginBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['username', 'password'],
+  properties: {
+    username: { type: 'string', minLength: 1, maxLength: 128 },
+    password: { type: 'string', minLength: 1, maxLength: 128 },
+  },
+};
 
-const localHost = /^(localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i;
+const allowedHosts = new Set([apiHost + ':' + apiPort, new URL(browserOrigin).host]);
 
-export function isLocalOrigin(origin: string): boolean {
-  try {
-    const url = new URL(origin);
-    return url.protocol === 'http:' && url.origin === origin && localHost.test(url.host);
-  } catch {
-    return false;
+function requireOrigin(request: FastifyRequest): void {
+  if (request.headers.origin !== browserOrigin || distinctHeader(request, 'origin') !== browserOrigin) {
+    throw new ApiError(403, 'ORIGIN_DENIED', 'This origin cannot access the local demo API.');
   }
 }
 
+function distinctHeader(request: FastifyRequest, name: string): string | undefined {
+  const raw = request.raw.rawHeaders;
+  let match: string | undefined;
+  for (let index = 0; index < raw.length; index += 2) {
+    if (raw[index]?.toLowerCase() !== name) continue;
+    if (match !== undefined) return undefined;
+    match = raw[index + 1];
+  }
+  return match;
+}
+
+function requireJson(request: FastifyRequest): void {
+  const mediaType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
+  if (mediaType !== 'application/json') {
+    throw new ApiError(415, 'INVALID_REQUEST', 'Use an application/json request body.');
+  }
+}
+
+function sessionOf(request: FastifyRequest): AuthenticatedSession {
+  if (!request.authSession) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in to continue.');
+  return request.authSession;
+}
+
 function denied(): ApiError {
-  return new ApiError(403, 'FORBIDDEN', 'The demo actor cannot access this resource.');
+  return new ApiError(403, 'FORBIDDEN', 'This account cannot access this resource.');
 }
 
-function canReadEmployee(actor: Actor, employee: Employee): boolean {
-  return actor.role === 'admin' || actor.role === 'accountant' || actor.employeeId === employee.id;
-}
-
-async function findEmployee(repository: AttendanceRepository, actor: Actor, employeeId: string): Promise<Employee> {
-  const matches = await repository.listEmployees(actor.companyId);
-  const employee = matches.find((item) => item.id === employeeId);
+async function findEmployee(repository: AttendanceRepository, actor: Principal, employeeId: string): Promise<Employee> {
+  const employees = await repository.listEmployees(actor.companyId);
+  const employee = employees.find((item) => item.companyId === actor.companyId && item.id === employeeId);
   if (!employee) throw denied();
   return employee;
 }
 
-export function createApp(repository: AttendanceRepository, allowedOrigins: readonly string[] = [
-  'http://localhost:5173', 'http://127.0.0.1:5173',
-]) {
-  if (allowedOrigins.some((origin) => !isLocalOrigin(origin))) {
-    throw new Error('The demo API only allows exact loopback HTTP origins.');
-  }
-
+export function createApp(repository: AttendanceRepository, authRepository: AuthRepository, auth = new AuthService(authRepository)) {
   const app = Fastify({
     bodyLimit: 16 * 1024,
+    trustProxy: false,
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: false } },
   });
-  app.decorateRequest('demoActor');
+  app.decorateRequest('authSession', null);
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ApiError) {
@@ -85,7 +107,7 @@ export function createApp(repository: AttendanceRepository, allowedOrigins: read
     if (status >= 400 && status < 500) {
       return reply.code(status).send({ error: { code: 'INVALID_REQUEST', message: 'The request does not match the API contract.' } });
     }
-    request.log.error('Demo API request failed');
+    request.log.error('V2 API request failed');
     return reply.code(500).send({ error: { code: 'INTERNAL_ERROR', message: 'The demo API could not complete this request.' } });
   });
 
@@ -95,70 +117,95 @@ export function createApp(repository: AttendanceRepository, allowedOrigins: read
 
   app.addHook('onRequest', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
-    if (!localHost.test(request.headers.host ?? '')) {
+    if (!allowedHosts.has(request.headers.host ?? '')) {
       throw new ApiError(403, 'HOST_DENIED', 'Use the loopback demo API address.');
     }
-    const origin = request.headers.origin;
-    if (origin !== undefined && !allowedOrigins.includes(origin)) {
-      throw new ApiError(403, 'ORIGIN_DENIED', 'This origin cannot access the local demo API.');
-    }
-  });
-
-  app.register(cors, {
-    origin: [...allowedOrigins],
-    methods: ['GET', 'POST'],
-    allowedHeaders: ['Content-Type', 'X-Dawam-Demo-Actor'],
+    if (request.headers.origin !== undefined) requireOrigin(request);
   });
 
   app.get('/health', async () => ({ status: 'ok' }));
 
   app.register(async (api) => {
-    api.addHook('onRequest', async (request: FastifyRequest) => {
-      const actor = getDemoActor(request.headers['x-dawam-demo-actor']);
-      if (!actor) throw new ApiError(401, 'UNKNOWN_ACTOR', 'Provide a supported X-Dawam-Demo-Actor.');
-      request.demoActor = actor;
-    });
-
-    api.get('/demo/bootstrap', async (request) => {
-      const actor = request.demoActor;
-      const { branch } = getDemoTenant(actor.companyId);
-      const employees = (await repository.listEmployees(actor.companyId))
-        .filter((employee) => employee.branchId === branch.id && (actor.role !== 'employee' || actor.employeeId === employee.id))
-        .map(({ id, displayName, companyId, branchId }) => ({ id, displayName, companyId, branchId }));
-      return { actor, branch, employees };
-    });
-
-    api.post<{ Body: EventInput }>('/attendance/events', { schema: { body: eventBody } }, async (request) => {
-      const actor = request.demoActor;
-      const input = request.body;
-      if (
-        !((actor.role === 'employee' && actor.employeeId === input.employeeId && input.source === 'PHONE') ||
-          (actor.role === 'kiosk' && input.source === 'KIOSK'))
-      ) throw denied();
-
-      const employee = await findEmployee(repository, actor, input.employeeId);
-      if (actor.role === 'kiosk' && employee.branchId !== getDemoTenant(actor.companyId).branch.id) throw denied();
-      parseOccurredAt(input.occurredAt);
-      return repository.capture(employee, input, new Date());
-    });
-
-    api.get('/attendance', async (request) => {
-      const actor = request.demoActor;
-      if (actor.role === 'kiosk') throw denied();
-      return { events: await repository.listEvents(actor.companyId, actor.employeeId) };
-    });
-
-    api.get<{ Querystring: { employeeId: string; month: string } }>(
-      '/payroll/preview', { schema: { querystring: monthQuery } }, async (request) => {
-        const actor = request.demoActor;
-        if (actor.role === 'kiosk') throw denied();
-        const { employeeId, month } = request.query;
-        const employee = await findEmployee(repository, actor, employeeId);
-        if (!canReadEmployee(actor, employee)) throw denied();
-        const events = await repository.listEvents(actor.companyId, employee.id);
-        return calculatePayroll(employee.id, month, employee.payPolicy, events);
+    api.post<{ Body: LoginBody }>('/auth/login', {
+      onRequest: async (request) => {
+        requireOrigin(request);
+        requireJson(request);
       },
-    );
+      schema: { body: loginBody },
+    }, async (request, reply) => {
+      const { username, password } = request.body;
+      const session = await auth.login(username, password, request.ip, cookieToken(request.headers.cookie));
+      reply.header('Set-Cookie', cookieName + '=' + session.cookie + '; Max-Age=28800; ' + cookieAttributes);
+      return { actor: publicActor(session.principal), csrfToken: session.csrfToken };
+    });
+
+    api.get('/auth/me', async (request) => {
+      const session = await auth.authenticate(cookieToken(request.headers.cookie));
+      return { actor: publicActor(session.principal), csrfToken: session.csrfToken };
+    });
+
+    api.post('/auth/logout', { onRequest: async (request) => requireOrigin(request) }, async (request, reply) => {
+      await auth.logout(cookieToken(request.headers.cookie), distinctHeader(request, 'x-dawam-csrf'));
+      return reply.header('Set-Cookie', cookieName + '=; Max-Age=0; ' + cookieAttributes).code(204).send();
+    });
+
+    api.register(async (protectedApi) => {
+      protectedApi.addHook('onRequest', async (request) => {
+        const write = request.method === 'POST';
+        if (write) requireOrigin(request);
+        request.authSession = await auth.authenticate(
+          cookieToken(request.headers.cookie), write, distinctHeader(request, 'x-dawam-csrf'),
+        );
+        if (write) requireJson(request);
+      });
+
+      protectedApi.get('/demo/bootstrap', async (request) => {
+        const { principal: actor } = sessionOf(request);
+        const branch = { id: actor.branch.id, name: actor.branch.name };
+        const employees = (await repository.listEmployees(actor.companyId))
+          .filter((employee) => employee.companyId === actor.companyId && employee.branchId === branch.id &&
+            (actor.role !== 'employee' || actor.employeeId === employee.id))
+          .map(({ id, displayName, companyId, branchId }) => ({ id, displayName, companyId, branchId }));
+        return { actor: publicActor(actor), branch, employees };
+      });
+
+      protectedApi.post<{ Body: EventInput }>('/attendance/events', { schema: { body: eventBody } }, async (request) => {
+        const { principal: actor } = sessionOf(request);
+        const input = request.body;
+        if (
+          !((actor.role === 'employee' && actor.employeeId === input.employeeId && input.source === 'PHONE') ||
+            (actor.role === 'kiosk' && input.source === 'KIOSK'))
+        ) throw denied();
+
+        const employee = await findEmployee(repository, actor, input.employeeId);
+        if (actor.role === 'kiosk' && employee.branchId !== actor.branch.id) throw denied();
+        parseOccurredAt(input.occurredAt);
+        return repository.capture(employee, input, new Date());
+      });
+
+      protectedApi.get('/attendance', async (request) => {
+        const { principal: actor } = sessionOf(request);
+        if (actor.role === 'admin' || actor.role === 'accountant') {
+          return { events: await repository.listEvents(actor.companyId) };
+        }
+        if (actor.role === 'employee' && actor.employeeId) {
+          return { events: await repository.listEvents(actor.companyId, actor.employeeId) };
+        }
+        throw denied();
+      });
+
+      protectedApi.get<{ Querystring: { employeeId: string; month: string } }>(
+        '/payroll/preview', { schema: { querystring: monthQuery } }, async (request) => {
+          const { principal: actor } = sessionOf(request);
+          const { employeeId, month } = request.query;
+          if (!(actor.role === 'admin' || actor.role === 'accountant' ||
+            (actor.role === 'employee' && actor.employeeId === employeeId))) throw denied();
+          const employee = await findEmployee(repository, actor, employeeId);
+          const events = await repository.listEvents(actor.companyId, employee.id);
+          return calculatePayroll(employee.id, month, employee.payPolicy, events);
+        },
+      );
+    });
   }, { prefix: '/api/v1' });
 
   return app;

@@ -49,20 +49,18 @@ export const employees: readonly Employee[] = [
   },
 ];
 
-const actors: readonly Actor[] = [
-  { id: 'admin', role: 'admin', companyId: 'company-1' },
-  { id: 'accountant', role: 'accountant', companyId: 'company-1' },
-  { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
-  { id: 'employee-2', role: 'employee', companyId: 'company-1', employeeId: 'employee-2' },
-  { id: 'kiosk', role: 'kiosk', companyId: 'company-1' },
+export type SeedAccount = Actor & { branchId: string };
+
+const seedAccounts: readonly SeedAccount[] = [
+  { id: 'admin', role: 'admin', companyId: 'company-1', branchId: 'branch-1' },
+  { id: 'accountant', role: 'accountant', companyId: 'company-1', branchId: 'branch-1' },
+  { id: 'employee-1', role: 'employee', companyId: 'company-1', branchId: 'branch-1', employeeId: 'employee-1' },
+  { id: 'employee-2', role: 'employee', companyId: 'company-1', branchId: 'branch-1', employeeId: 'employee-2' },
+  { id: 'kiosk', role: 'kiosk', companyId: 'company-1', branchId: 'branch-1' },
+  { id: 'employee-3', role: 'employee', companyId: 'company-2', branchId: 'branch-2', employeeId: 'employee-3' },
+  { id: 'admin-2', role: 'admin', companyId: 'company-2', branchId: 'branch-2' },
 ];
 
-export function getDemoActor(header: string | string[] | undefined): Actor | undefined {
-  return actors.find((actor) => actor.id === header);
-}
-
-export function getDemoTenant(companyId: string): DemoTenant {
-  const tenant = tenants.find((item) => item.id === companyId);
-  if (!tenant) throw new Error('Demo actor has no configured tenant.');
-  return tenant;
+export function findSeedAccount(username: string | undefined): SeedAccount | undefined {
+  return seedAccounts.find((account) => account.id === username);
 }
