@@ -1,14 +1,14 @@
 /* eslint-disable no-restricted-globals */
 /**
- * Conservative Service Worker for Dawam V1-002 PWA shell.
+ * Conservative Service Worker for Dawam V2-002 PWA shell.
  *
  * Security & privacy rule:
  * - Cache ONLY public app-shell assets (HTML, JS/CSS bundles, manifest, icons).
- * - NEVER cache /api/*, /health, or any request carrying X-Dawam-Demo-Actor.
+ * - NEVER cache /api/* (including /api/v1/auth/*), /health, or any authenticated/CSRF request.
  * - Do NOT claim or promise OS-level background sync.
  */
 
-const SHELL_CACHE = 'dawam-shell-v1';
+const SHELL_CACHE = 'dawam-shell-v2';
 const PRECACHE_URLS = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -34,8 +34,12 @@ self.addEventListener('activate', (event) => {
 function isPublicShellRequest(request) {
   if (request.method !== 'GET') return false;
 
-  // Never cache requests carrying actor/session headers.
-  if (request.headers.has('X-Dawam-Demo-Actor') || request.headers.has('Authorization')) {
+  // Never cache requests carrying auth, CSRF, or legacy actor headers.
+  if (
+    request.headers.has('X-Dawam-CSRF') ||
+    request.headers.has('X-Dawam-Demo-Actor') ||
+    request.headers.has('Authorization')
+  ) {
     return false;
   }
 

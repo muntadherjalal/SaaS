@@ -1,51 +1,132 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiClientError, HttpDawamApi } from './client';
+import { ApiClientError, HttpDawamApi, isSessionRevokedError } from './client';
 
-describe('HttpDawamApi', () => {
-  it('sends X-Dawam-Demo-Actor header and parses bootstrap JSON', async () => {
+describe('HttpDawamApi (V2 Auth)', () => {
+  it('calls relative URLs with same-origin credentials and no legacy demo actor header', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify({
-          actor: { id: 'employee-1', role: 'employee', companyId: 'company-demo-1', employeeId: 'employee-1' },
-          branch: { id: 'branch-1', name: 'Branch 1' },
-          employees: [{ id: 'employee-1', displayName: 'Demo 1', companyId: 'company-demo-1', branchId: 'branch-1' }],
+          actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+          csrfToken: 'csrf-token-1',
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       ),
     );
 
-    const api = new HttpDawamApi('http://127.0.0.1:3000/', fetchMock as unknown as typeof fetch);
-    const res = await api.bootstrap('employee-1');
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    const res = await api.login({ username: 'employee-1', password: 'synthetic-test-password-123' });
 
     expect(res.actor.id).toBe('employee-1');
+    expect(api.getCsrfToken()).toBe('csrf-token-1');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('http://127.0.0.1:3000/api/v1/demo/bootstrap');
-    expect(new Headers(init.headers).get('X-Dawam-Demo-Actor')).toBe('employee-1');
+    expect(url).toBe('/api/v1/auth/login');
+    expect(init.credentials).toBe('same-origin');
+    const headers = new Headers(init.headers);
+    expect(headers.get('X-Dawam-Demo-Actor')).toBeNull();
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
   });
 
-  it('surfaces API error JSON without falling back', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          error: { code: 'FORBIDDEN_KIOSK_PAYROLL', message: 'Kiosk cannot access payroll' },
-        }),
-        { status: 403, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+  it('sends X-Dawam-CSRF on attendance POST and logout, and clears token on logout', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-me-token',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'evt-1',
+            clientEventId: 'cid-1',
+            employeeId: 'employee-1',
+            kind: 'IN',
+            occurredAt: '2026-12-18T08:00:00.000Z',
+            source: 'PHONE',
+            verification: 'DEMO_QR',
+            status: 'ACCEPTED',
+            receivedAt: '2026-12-18T08:00:01.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
 
-    const api = new HttpDawamApi('http://127.0.0.1:3000', fetchMock as unknown as typeof fetch);
-    await expect(api.payrollPreview('kiosk', 'employee-1', '2026-12')).rejects.toMatchObject({
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.me();
+
+    await api.postAttendanceEvent({
+      clientEventId: 'cid-1',
+      employeeId: 'employee-1',
+      kind: 'IN',
+      occurredAt: '2026-12-18T08:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+
+    const [, postInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(new Headers(postInit.headers).get('X-Dawam-CSRF')).toBe('csrf-me-token');
+
+    await api.logout();
+    const [logoutUrl, logoutInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(logoutUrl).toBe('/api/v1/auth/logout');
+    expect(logoutInit.method).toBe('POST');
+    expect(new Headers(logoutInit.headers).get('X-Dawam-CSRF')).toBe('csrf-me-token');
+    expect(api.getCsrfToken()).toBeNull();
+  });
+
+  it('clears in-memory CSRF token on 401 or 403 CSRF_INVALID', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'kiosk', role: 'kiosk', companyId: 'company-1' },
+            csrfToken: 'csrf-kiosk',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: 'CSRF_INVALID', message: 'Invalid CSRF token' },
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.me();
+    expect(api.getCsrfToken()).toBe('csrf-kiosk');
+
+    await expect(
+      api.postAttendanceEvent({
+        clientEventId: 'cid-2',
+        employeeId: 'employee-1',
+        kind: 'IN',
+        occurredAt: '2026-12-18T08:00:00.000Z',
+        source: 'KIOSK',
+        verification: 'DEMO_PIN',
+      }),
+    ).rejects.toMatchObject({
       name: 'ApiClientError',
       status: 403,
-      code: 'FORBIDDEN_KIOSK_PAYROLL',
-      message: 'Kiosk cannot access payroll',
+      code: 'CSRF_INVALID',
     });
+
+    expect(api.getCsrfToken()).toBeNull();
   });
 
   it('throws ApiClientError with isNetworkError=true on network failure', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
-    const api = new HttpDawamApi('http://127.0.0.1:3000', fetchMock as unknown as typeof fetch);
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
 
     try {
       await api.health();
@@ -55,5 +136,149 @@ describe('HttpDawamApi', () => {
       expect((err as ApiClientError).isNetworkError).toBe(true);
       expect((err as ApiClientError).code).toBe('NETWORK_ERROR');
     }
+  });
+
+  it('guards CSRF updates and 401 clearing against stale session generations', async () => {
+    let resolveStaleMe!: (res: Response) => void;
+    let resolveStaleProtected!: (res: Response) => void;
+
+    const fetchMock = vi
+      .fn()
+      // 1. Stale me() in gen 0
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveStaleMe = resolve;
+          }),
+      )
+      // 2. Stale protected call in gen 0 that will return 401 later
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveStaleProtected = resolve;
+          }),
+      )
+      // 3. New login() in gen 1
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-2', role: 'employee', companyId: 'company-1', employeeId: 'employee-2' },
+            csrfToken: 'csrf-new-gen1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    const staleMePromise = api.me();
+    const staleProtectedPromise = api.listAttendance();
+
+    // Advance session generation (e.g., logout/login switch)
+    api.advanceSessionGeneration();
+    await api.login({ username: 'employee-2', password: 'synthetic-test-password-123' });
+    expect(api.getCsrfToken()).toBe('csrf-new-gen1');
+
+    // Now resolve stale gen-0 responses
+    resolveStaleMe(
+      new Response(
+        JSON.stringify({
+          actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+          csrfToken: 'csrf-stale-gen0',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await staleMePromise;
+    expect(api.getCsrfToken()).toBe('csrf-new-gen1');
+
+    resolveStaleProtected(
+      new Response(
+        JSON.stringify({ error: { code: 'AUTH_REQUIRED', message: 'Expired' } }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await expect(staleProtectedPromise).rejects.toMatchObject({ status: 401 });
+    // Stale 401 must NOT wipe the new session's CSRF token
+    expect(api.getCsrfToken()).toBe('csrf-new-gen1');
+  });
+
+  it('retains CSRF token on logout network error and distinguishes 401 from 403 CSRF_INVALID', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-logout-test',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockRejectedValueOnce(new TypeError('Offline'));
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.me();
+    await expect(api.logout()).rejects.toMatchObject({ isNetworkError: true });
+    expect(api.getCsrfToken()).toBe('csrf-logout-test');
+
+    expect(
+      isSessionRevokedError(new ApiClientError('Unauthorized', { status: 401, code: 'AUTH_REQUIRED' })),
+    ).toBe(true);
+    expect(
+      isSessionRevokedError(new ApiClientError('Bad CSRF', { status: 403, code: 'CSRF_INVALID' })),
+    ).toBe(false);
+  });
+
+  it('retains only logout CSRF snapshot on preserveCsrf=logout and blocks older responses from replacing active token', async () => {
+    let resolveOlderMe!: (res: Response) => void;
+    const fetchMock = vi
+      .fn()
+      // 1. Initial login sets csrf-active-1
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-active-1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 2. Older in-flight me() started before logout
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveOlderMe = resolve;
+          }),
+      )
+      // 3. logout() succeeds 204
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.login({ username: 'employee-1', password: 'synthetic-test-password-123' });
+    const olderMePromise = api.me();
+
+    // Advance generation for logout: active csrfToken cleared, logoutCsrfToken snapshot retained
+    api.advanceSessionGeneration({ preserveCsrf: 'logout' });
+    expect(api.getCsrfToken()).toBeNull();
+    expect(api.getLogoutCsrfToken()).toBe('csrf-active-1');
+
+    // Older me() resolves with stale token -> must NOT replace active csrfToken
+    resolveOlderMe(
+      new Response(
+        JSON.stringify({
+          actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+          csrfToken: 'csrf-stale-me',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await olderMePromise;
+    expect(api.getCsrfToken()).toBeNull();
+
+    // Logout still sends the retained logout CSRF snapshot and clears it on 204
+    await api.logout();
+    const [, logoutInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(new Headers(logoutInit.headers).get('X-Dawam-CSRF')).toBe('csrf-active-1');
+    expect(api.getLogoutCsrfToken()).toBeNull();
   });
 });

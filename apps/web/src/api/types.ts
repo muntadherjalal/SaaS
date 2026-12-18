@@ -90,14 +90,30 @@ export interface ApiErrorBody {
   };
 }
 
-/** The operations the UI needs. Implemented by the real HTTP client and the labeled fixture client. */
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface AuthSessionResponse {
+  actor: BootstrapActor;
+  csrfToken: string;
+}
+
+/** The operations the UI needs. Implemented by the real HTTP client and test-only mocks. */
 export interface DawamApi {
   readonly kind: 'api' | 'fixture';
   health(): Promise<HealthResponse>;
-  bootstrap(actor: DemoActor): Promise<BootstrapResponse>;
-  postAttendanceEvent(actor: DemoActor, input: AttendanceEventInput): Promise<AttendanceEvent>;
-  listAttendance(actor: DemoActor): Promise<AttendanceListResponse>;
-  payrollPreview(actor: DemoActor, employeeId: string, month: string): Promise<PayrollPreview>;
+  login(input: LoginRequest): Promise<AuthSessionResponse>;
+  me(): Promise<AuthSessionResponse>;
+  logout(): Promise<void>;
+  bootstrap(): Promise<BootstrapResponse>;
+  postAttendanceEvent(input: AttendanceEventInput): Promise<AttendanceEvent>;
+  listAttendance(): Promise<AttendanceListResponse>;
+  payrollPreview(employeeId: string, month: string): Promise<PayrollPreview>;
+  clearSession?(): void;
+  advanceSessionGeneration?(options?: { preserveCsrf?: 'none' | 'logout' | 'active' }): number;
+  getSessionGeneration?(): number;
 }
 
 export function isDemoActor(value: unknown): value is DemoActor {
