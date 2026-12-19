@@ -82,3 +82,7 @@ V3-000 acceptance: record owner decisions (integrated HR/supporting finance, SME
 - [V3 plan and accelerated workflow](V3_PLAN.md)
 
 Next: prepare V3-001 consolidated product blueprint for owner design review; approval of any subsequent implementation is separate. No external agents have been dispatched for V3.
+
+### V3-001 blueprint draft — owner review pending
+
+Owner explicitly authorized publication of this draft and TASKS.md update in ops/coordination only. Coordinator path claim: ops/PRODUCT_BLUEPRINT.md (new) and append-only ops/TASKS.md. Dependency: V3-000 and accepted V2 baseline f10100db2147843d7d5c9f1a5936267292056860. State: **In review** upon verified publication. [Product blueprint](PRODUCT_BLUEPRINT.md) covers 45 screen groups (18 representative prototype groups and 27 mapped for later design), all 11 eventual core capabilities, three experiences, role/scope templates, 11 journeys, adaptive onboarding and exception states. Coordinator self-review only; no independent review or runtime testing claimed. No product code, auth contract changes, publish-helper authorization, external dispatch, real data or deployment. Path claim released after publication. Owner next action: review and approve or revise the blueprint and V3-002 design-only prototype scope/fidelity. No executable prototype or product implementation authorized by this entry.
