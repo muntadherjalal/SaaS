@@ -63,3 +63,22 @@ Owner explicitly approved documenting Phase 02 results, creating `integration/v2
 - Live results: employee authentication, online attendance, offline queue and automatic reconnect, four new distinct ACCEPTED synthetic attendance events, explicit same-ID replay with no duplicate, persistence after API restart, normal logout and /me 401, employee-2 and admin-2 tenant/employee isolation, cross-employee/cross-company payroll denial, durable offline logout lock across refresh and successful completion after reconnect, all passed.
 - Runtime tool revision `3e34bdc55c18576403df3bef189f872f07e04904` on `ops/automation-tools`. The owner resolved an initial port conflict and insufficient application-role schema privileges with targeted grants restricted to the synthetic V2 database. No schema migration/reset, real data, credentials, raw logs or deployment. Verification was executed locally by the owner using the versioned runner; coordinator inspected the published sanitized receipts.
 - Final remote comparisons confirmed main, integration/v1-foundation, both V1 feature refs, both V2 feature refs and integration/v2-auth are identical to their previously approved SHAs. The two independently approved implementation deliveries and V1 remain untouched. Synthetic verification does not establish production readiness; the existing PIN/QR, local HTTP and offline limitations remain.
+
+## Phase V3 — product discovery and design (2026-12-19, Asia/Baghdad)
+
+Owner authorized preparation, review and publication of five planning documents on `ops/coordination` only. No change to main, V1, V2, product code, databases, infrastructure, deployment or billing. Accepted V2 baseline: `f10100db2147843d7d5c9f1a5936267292056860`. No repeat of V2-003.
+
+| Task | Owner / delivery | State |
+|---|---|---|
+| V3-000 | Coordinator; docs-only path claim: five new documents listed below and append-only TASKS.md | Done at publication subject to remote verification; self-review of scope and consistency; no independent reviewer claim |
+| V3-001 | Coordinator; product blueprint and consolidated design review | Planned; no code or branch write assignment |
+
+V3-000 acceptance: record owner decisions (integrated HR/supporting finance, SMEs, Smart Adaptive Platform, three experiences, Basic/Advanced/future visual rule builder, all eleven eventual core capabilities, multilingual Arabic/English first, company branding, provisional name, Adaptive Glass/light-dark-system); mark proposed design tokens and future stage sequencing as proposals; preserve V2 evidence and all protected refs. Path claim releases upon publication. No changes to machine-readable publish allowlist.
+
+- [Product vision](PRODUCT_VISION.md)
+- [Product architecture](PRODUCT_ARCHITECTURE.md)
+- [Design system](DESIGN_SYSTEM.md)
+- [Product roadmap](PRODUCT_ROADMAP.md)
+- [V3 plan and accelerated workflow](V3_PLAN.md)
+
+Next: prepare V3-001 consolidated product blueprint for owner design review; approval of any subsequent implementation is separate. No external agents have been dispatched for V3.
