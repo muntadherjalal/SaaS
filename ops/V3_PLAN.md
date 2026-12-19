@@ -24,3 +24,7 @@ Representative prototype: company onboarding, Workspace overview/people/employee
 
 ## Next authorized action
 Owner-approved planning records may be published on ops/coordination. V3-001 design specification is proposed next, with a single consolidated design review packet. No implementation authorization inferred. Record completed/blocked work in TASKS.md. Do not add V3 publish-helper permissions until a new separate branch/task is explicitly authorized. See [WORKFLOW.md](WORKFLOW.md).
+
+
+## V3-FINAL consolidation (supersedes next-action sequencing above)
+Owner approved blueprint V3-001, authorized V3-002 isolated executable prototype and provisionally accepted corrected visual direction. Owner then authorized consolidating V3-003/V3-004 documentation in one operation on ops/coordination. The deliverables are in [V3-FINAL review packet](V3_FINAL_REVIEW.md), [Design system v0.2](DESIGN_SYSTEM.md) and [V4 implementation readiness](V4_IMPLEMENTATION_PLAN.md). No external dispatch or product code/branch changes. **Current action after publication: consolidated analysis/review and owner closure decision.** Do not label V3 closed or V4 implemented merely because documents exist. Existing workflow, explicit implementation/merge approvals, protected refs and safety boundaries remain binding.

@@ -86,3 +86,17 @@ Next: prepare V3-001 consolidated product blueprint for owner design review; app
 ### V3-001 blueprint draft — owner review pending
 
 Owner explicitly authorized publication of this draft and TASKS.md update in ops/coordination only. Coordinator path claim: ops/PRODUCT_BLUEPRINT.md (new) and append-only ops/TASKS.md. Dependency: V3-000 and accepted V2 baseline f10100db2147843d7d5c9f1a5936267292056860. State: **In review** upon verified publication. [Product blueprint](PRODUCT_BLUEPRINT.md) covers 45 screen groups (18 representative prototype groups and 27 mapped for later design), all 11 eventual core capabilities, three experiences, role/scope templates, 11 journeys, adaptive onboarding and exception states. Coordinator self-review only; no independent review or runtime testing claimed. No product code, auth contract changes, publish-helper authorization, external dispatch, real data or deployment. Path claim released after publication. Owner next action: review and approve or revise the blueprint and V3-002 design-only prototype scope/fidelity. No executable prototype or product implementation authorized by this entry.
+
+
+### V3-FINAL — consolidated documentation and review checkpoint
+Owner approved V3-001 blueprint and authorized V3-002 isolated synthetic executable prototype, then provisionally accepted corrected design ("حاليا خلي نمشي هيج"). Owner authorized consolidation of V3-003/004 on ops/coordination in one batch, analysis afterward and closure only after review. Accepted product SHA remains f10100db2147843d7d5c9f1a5936267292056860.
+
+| Task | State | Delivery / evidence |
+|---|---|---|
+| V3-001 | Done (design scope approved) | 45 groups, 18 representative, 27 mapped; PRODUCT_BLUEPRINT.md |
+| V3-002 | Prototype delivered; provisional direction accepted | corrected standalone Library HTML rev 1, 12 VM checks passed; Playwright launch unavailable, no end-to-end/browser/accessibility assurance |
+| V3-003 | Documentation delivered / In review | DESIGN_SYSTEM.md v0.2, real-browser and final identity checks open |
+| V3-004 | Documentation delivered / In review | proposed V4_IMPLEMENTATION_PLAN.md; no active assignments |
+| V3-FINAL | In review | V3_FINAL_REVIEW.md; consolidated analysis and owner closure decision pending |
+
+Coordinator path claim for this batch: append-only ops/DESIGN_SYSTEM.md, append-only ops/V3_PLAN.md, append-only ops/TASKS.md, new ops/V4_IMPLEMENTATION_PLAN.md and ops/V3_FINAL_REVIEW.md. Release after verified publication. Acceptance for documentation: reconcile approvals, artifact hash and limitations, component/token spec, all eleven capabilities, candidate first V4 slice, disjoint routing, tests and gates. No product code, auth/DB changes, new branches, allowlist edits, external agent dispatch, real data or deployments. Self-review only. Next: single consolidated analysis/review, record findings/owner disposition, close V3 only after approval; then separately authorize V4 scope and exact task/path claims.
