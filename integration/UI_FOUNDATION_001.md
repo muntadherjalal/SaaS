@@ -8,6 +8,9 @@
 - Claim: this record, `DESIGN.md`, `design/QUALITY_GATES.md`, `design/TOOLCHAIN.md`, `design/skills/dawam-ui/SKILL.md`; no other paths.
 - Read first: [AGENTS](../AGENTS.md), [Project memory](../PROJECT_MEMORY.md), [V4 refresh](V4_DESIGN_REFRESH.md), [Liquid Glass handoff](V4_DESIGN_LIQUID_GLASS.md).
 
+## Owner decision — Apple-inspired visual direction
+The owner selected Apple-inspired Liquid Glass as the primary direction and authorized this documentation refinement in the same isolated branch. Claim for this refinement: ChatGPT, this record and DESIGN.md only. This approves the aesthetic direction, not the final artboards or a code change. Preserve original Dawam branding and all functional constraints. Independent review, Stitch reference refinement and browser verification remain pending.
+
 ## Deliverables and acceptance
 1. Original, bilingual-ready visual direction and semantic token agreement in [DESIGN](../DESIGN.md). Existing tokens are not changed. Final identity and token mapping require visual approval.
 2. Portable [design skill](../design/skills/dawam-ui/SKILL.md) and [toolchain plan](../design/TOOLCHAIN.md); no third-party skill executed or installed.
