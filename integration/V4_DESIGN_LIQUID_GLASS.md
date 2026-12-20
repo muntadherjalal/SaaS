@@ -2,12 +2,18 @@
 
 ## Task registry and ownership
 
-- **State:** Planned; awaiting Codex implementation and verification on the owner's Windows development environment.
+- **State:** Blocked for integration. Local implementation and evidence delivered for owner review.
 - **Implementation owner:** Codex, after confirming scope and exclusive path claim. Handoff author: ChatGPT. Independent visual/functional reviewer: unassigned.
 - **Authorized delivery:** Owner approved creation and push of `feat/v4-liquid-glass` only and this task handoff. No edits to other branches, merging, production deployment, or unrestricted remote pushes. Authenticate only with the owner's approved account and never expose credentials.
 - **Baseline:** `1311ce3d31c696787a7e4b4af9ef63c59dabfb58` from V4-DESIGN-001. Verify ancestry and a clean dedicated worktree before starting. Preserve any unexpected local edits.
 - **Writable claim:** This task record is the only handoff-author write. Codex may claim presentation-only files under `apps/web/src/ui/`, existing presentation components in `apps/web/src/hr/` and other existing web presentation paths, tightly scoped UI tests, and this task/evidence record after confirming exact paths. Do not edit API/auth/session/offline business logic, database/schema, or unrelated paths. Do not alter package dependencies without approval.
 - **Dependencies:** Existing V4 web source, approved Stitch reference project, existing test scripts and synthetic preview. Read `AGENTS.md`, `PROJECT_MEMORY.md`, and `integration/V4_DESIGN_REFRESH.md` first.
+
+### Exclusive path claim
+
+Codex claimed `apps/web/src/ui/theme.css`, `apps/web/src/ui/Shell.tsx`, `apps/web/src/styles.css`, `apps/web/src/components/LoginForm.tsx` and this record for presentation work in `codex/v4-design-002`. The clean checkout at `59d283e` contains the required V4-DESIGN-001 baseline. The first checkout was attached on C:. The branch was checked out on E: after C: ran out of space and Git could not move a worktree across volumes.
+
+Stitch CLI reported no authenticated account or design credentials. Implementation uses the written B3 specification. The artboard comparison is pending an authorized export or sign-in.
 
 ## Approved visual references — Google Stitch
 
@@ -54,3 +60,16 @@ The B3 Design System is separately editable in the same project, along with pres
 Stitch visibly reported 8 new screens plus a design system created, in addition to the two approved B3 dashboard variants. The preceding visual inspection identified excessive empty space on several screens; this is a refinement target. Export → Agent listed the ten screen IDs and paths above. No implementation or runtime verification for this task has occurred yet. The handoff starts from the verified V4-DESIGN-001 commit; no previous branch or production changes are intended.
 
 Next action: Codex on the owner's Windows machine fetches this branch, creates a fresh dedicated worktree, reads this task and confirms exact file ownership, then retrieves the B3 design references and performs the bounded implementation and verification. Stop for any blocked authorization or material scope conflict. Return the implementation commit, preview, test evidence, visual evidence and residual gaps for owner review.
+
+## Local implementation and verification
+
+The Liquid Glass styling applies to the existing login, workspace overview, directory, profiles, organization, attendance, payroll preview, company settings, employee and kiosk surfaces. It adds a layered canvas, translucent navigation and utility controls, visible active states, responsive metrics and contained table scrolling. Dense forms and tables use solid surfaces. Plex fonts are used when installed locally, with existing system fallbacks. Unsupported prototype-only flows are deferred. Legacy attendance, payroll and outbox panels still contain Arabic copy in English mode.
+
+- Verified `npm test` from `apps/web` using the lockfile. Final run passed 70 tests across five files. One earlier run under concurrent Chromium load timed out in the existing offline punch replay test during employee sign-out. The serial rerun passed.
+- Verified `npm run typecheck` and `npm run build`. The build also verified five PWA artifacts in `dist/`.
+- Chromium checked 844 viewport and surface combinations per version at 1440, 1024, 760, 390 and 320 px, in Arabic RTL and English LTR, with all four accent presets and light, dark, and system resolving to each. It reported zero page errors or page-level overflow and no inspected controls outside the viewport. Dense tables scroll within their wrappers. Reduced-transparency emulation on load confirmed an opaque surface without blur, and reduced-motion emulation shortened control transitions. The test covers the supported Chromium environment. Unsupported-blur fallback uses the default solid style.
+- Chromium exercised invalid and successful login, logout, workspace navigation, directory and profile access, the accountant's read-only company settings, employee profile and kiosk scope, and protected HR masking on disconnect. The baseline and updated fixture previews both retained the HR lock after a browser online event. This leaves automatic HR reconnect unverified in Chromium. Existing automated tests cover guarded re-verification, pending queue replay and error handling. An independent review and an approved synthetic API/DB integration run remain outstanding.
+- Local synthetic comparison screenshots and the fixture harness live under the checkout's ignored `.cache/preview-evidence/` directory. Representative comparisons cover desktop overview, mobile login and directory, workspace and role-specific views. Stitch auth was unavailable, so B3 comparison is still pending. The running local fixture preview is intended for `http://127.0.0.1:5177/`. Sign in with the synthetic account `admin` and the preview-only password `preview-only`.
+- Reviewed the diff against `59d283e` and scoped the local commit to the four claimed presentation files and this record. The preview harness uses the existing injected fixture API outside tracked files. It does not enter the production build. No remote push, merge or deployment occurred.
+
+Codex releases the write claim at handoff. The owner retains the branch and integration decision. The next authorized action is owner review of the local implementation and assignment of independent review. Integration remains blocked pending the Stitch comparison, reconnect verification and required review.

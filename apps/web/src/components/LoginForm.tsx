@@ -49,9 +49,8 @@ export function LoginForm({
 
   return (
     <section
-      className="card"
+      className="card dawam-login-card"
       aria-labelledby="login-title"
-      style={{ maxWidth: '480px', marginInline: 'auto', marginBlock: '1rem', width: '100%' }}
     >
       <div className="card-header">
         <h2 id="login-title">{messages.loginTitle}</h2>
@@ -108,7 +107,7 @@ export function LoginForm({
         </div>
       )}
 
-      <form onSubmit={(e) => void handleSubmit(e)} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+      <form onSubmit={(e) => void handleSubmit(e)} className="dawam-login-form">
         <div className="field">
           <label htmlFor="login-username">{messages.loginUsernameLabel}</label>
           <input
@@ -143,7 +142,6 @@ export function LoginForm({
             type="submit"
             className="btn btn-primary"
             disabled={loading || !isOnline}
-            style={{ width: '100%' }}
           >
             {loading ? messages.loginSubmitBusy : messages.loginSubmitBtn}
           </button>

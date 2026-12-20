@@ -1,5 +1,5 @@
 /**
- * Dawam Adaptive Glass Design System — v0.2 token baseline
+ * Dawam Liquid Glass design system
  * Semantic CSS custom properties with Light/Dark modes, 4 approved company accents,
  * solid fallbacks for dense data/reduced-transparency/unsupported backdrop-filter,
  * logical RTL/LTR properties, and prefers-reduced-motion compliance.
@@ -82,8 +82,8 @@
   --ribbon-strong: #ffd387;
 
   /* Typography (local readable system fallbacks; no external CDN) */
-  --font-sans: 'Segoe UI', Tahoma, Arial, system-ui, -apple-system, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: 'IBM Plex Sans Arabic', 'Segoe UI', Tahoma, Arial, system-ui, -apple-system, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   /* Shell dimensions */
   --sidebar-width: 242px;
@@ -190,29 +190,6 @@
   --accent-hover: #ffd1a1;
   --on-accent: #101b32;
   --accent-soft: #47311e;
-}
-
-/* Glass material with solid fallback */
-.glass-surface {
-  background: var(--glass);
-  border: 1px solid var(--divider);
-  box-shadow: var(--shadow-glass);
-  backdrop-filter: blur(var(--blur-glass));
-  -webkit-backdrop-filter: blur(var(--blur-glass));
-}
-
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .glass-surface {
-    background: var(--surface);
-  }
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .glass-surface {
-    background: var(--surface);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -535,27 +512,7 @@
 }
 
 
-/* V4-DESIGN-001 — original Dawam navy / teal visual identity.
-   Keep company accent presets, semantic colors, and accessibility fallbacks intact. */
-:root,
-[data-theme='light'] {
-  --canvas: #f3f6f8;
-  --surface-alt: #f5f8fa;
-  --glass: rgba(255, 255, 255, 0.82);
-  --divider: #dce5e9;
-  --shadow: 0 3px 16px rgba(16, 46, 67, 0.055);
-  --shadow-glass: 0 6px 24px rgba(16, 46, 67, 0.055);
-}
-
-[data-theme='dark'] {
-  --canvas: #101d29;
-  --surface-alt: #253747;
-  --glass: rgba(24, 39, 53, 0.9);
-  --divider: #34485a;
-  --shadow: 0 3px 16px rgba(0, 0, 0, 0.25);
-  --shadow-glass: 0 6px 24px rgba(0, 0, 0, 0.3);
-}
-
+/* Dawam workspace and overview layout */
 .dawam-workspace {
   max-inline-size: 1520px;
   gap: clamp(16px, 2vw, 28px);
@@ -727,17 +684,204 @@
 }
 
 @media (max-width: 380px) {
-  .dawam-overview-hero .metrics-grid {
-    grid-template-columns: minmax(0, 1fr);
+  .dawam-overview-hero .metric-box:first-child {
+    grid-column: 1 / -1;
+  }
+}
+
+
+/* B3 Liquid Glass materials. Tables and input surfaces remain solid. */
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --canvas: #f3f6f8;
+  --surface-alt: #f2f7f8;
+  --text: #102e43;
+  --muted: #486276;
+  --divider: #d3e0e7;
+  --control-border: #6f8594;
+  --glass: #fbfeffc2;
+  --glass-border: #fff;
+  --canvas-glow: #d1f2e9;
+  --canvas-halo: #dce9fa;
+  --shadow: 0 10px 30px #102e430a;
+  --shadow-glass: 0 1px 2px #102e4310, 0 14px 38px #102e4310;
+  --ribbon-bg: #102e43;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --canvas: #0b1620;
+  --surface: #152632;
+  --surface-alt: #1c303e;
+  --text: #f1f8fa;
+  --muted: #afc4cf;
+  --divider: #3b5160;
+  --control-border: #718b9b;
+  --glass: #152a38d4;
+  --glass-border: #4c6271;
+  --canvas-glow: #153a3d;
+  --canvas-halo: #213049;
+  --shadow: 0 10px 30px #0004;
+  --shadow-glass: 0 1px 2px #0005, 0 14px 38px #0004;
+  --ribbon-bg: #10212f;
+}
+
+:root {
+  --brand-ink: #102e43;
+  --brand-teal: #087368;
+  --brand-mint: #83efd2;
+  --motion-control: 160ms ease-out;
+}
+
+html > body {
+  min-block-size: 100vh;
+  background:
+    radial-gradient(ellipse at 90% 6%, var(--canvas-glow), transparent 40rem),
+    radial-gradient(ellipse at 4% 58%, var(--canvas-halo), transparent 45rem),
+    var(--canvas);
+}
+
+.glass-surface {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  box-shadow: var(--shadow-glass);
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  @media (prefers-reduced-transparency: no-preference) {
+    .glass-surface {
+      background: var(--glass);
+      border-color: var(--glass-border);
+      backdrop-filter: blur(var(--blur-glass));
+      -webkit-backdrop-filter: blur(var(--blur-glass));
+    }
+  }
+}
+
+.dawam-sidebar {
+  max-block-size: calc(100vh - 2 * var(--space-4));
+  overflow-y: auto;
+}
+
+.dawam-workspace .dawam-brand-avatar,
+.dawam-brand-avatar {
+  background: linear-gradient(145deg, var(--brand-teal), var(--brand-ink));
+  color: var(--brand-mint);
+  box-shadow: inset 0 1px 0 #ffffff38, 0 4px 12px #102e4329;
+}
+
+.dawam-nav-btn {
+  justify-content: flex-start;
+  overflow-wrap: anywhere;
+  transition: background-color var(--motion-control), box-shadow var(--motion-control);
+}
+
+.dawam-workspace .dawam-nav-btn[aria-current='page'] {
+  border-color: var(--divider);
+  border-inline-start-color: var(--accent);
+  box-shadow: inset 0 1px 0 var(--glass-border), var(--shadow-sm);
+}
+
+.dawam-nav-btn:active,
+.dawam-tab-btn:active,
+.btn:active:not(:disabled) {
+  translate: 0 1px;
+}
+
+.dawam-nav-glyph {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+[aria-current='page'] .dawam-nav-glyph {
+  color: var(--accent);
+}
+
+.dawam-select-compact {
+  min-block-size: 44px;
+  border-color: var(--control-border);
+}
+
+.dawam-workspace .dawam-utility-bar,
+.dawam-employee-tabs {
+  border-radius: var(--radius-shell);
+  box-shadow: var(--shadow-glass);
+}
+
+.dawam-overview-hero > .card {
+  background: var(--brand-ink);
+  gap: var(--space-4);
+}
+
+.dawam-overview-hero .card-header h2 {
+  font-size: clamp(1.4rem, 3vw, 2.2rem);
+  line-height: 1.25;
+}
+
+.dawam-overview-hero .metric-box {
+  background: #1c4053;
+}
+
+.dawam-overview-hero .btn-secondary {
+  background: #214758;
+}
+
+.dawam-overview-hero .btn-secondary:hover:not(:disabled) {
+  background: #31576a;
+}
+
+@media (prefers-reduced-transparency: no-preference) {
+  .dawam-overview-hero > .card {
+    background: radial-gradient(ellipse at top, #17615e, transparent 75%), var(--brand-ink);
   }
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  .dawam-overview-hero > .card {
-    background: #102e43;
+  html > body {
+    background: var(--canvas);
   }
 
-  .dawam-overview-hero .metric-box {
-    background: #183b50;
+  .glass-surface {
+    background: var(--surface);
+    border-color: var(--divider);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .dawam-overview-hero > .card {
+    background: var(--brand-ink);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dawam-nav-btn:active,
+  .dawam-tab-btn:active,
+  .btn:active:not(:disabled) {
+    translate: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .dawam-sidebar {
+    max-block-size: none;
+    overflow: visible;
+  }
+
+  .dawam-nav-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.5rem), 1fr));
+  }
+
+  .dawam-nav-btn {
+    display: grid;
+    inline-size: 100%;
+    min-block-size: 60px;
+    gap: var(--space-1);
+    padding-inline: var(--space-1);
+    justify-items: center;
+    justify-content: stretch;
+    text-align: center;
+    overflow-wrap: normal;
   }
 }

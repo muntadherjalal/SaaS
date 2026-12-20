@@ -7,6 +7,14 @@ import { ThemeMode } from './theme';
 export type WorkspaceSection = 'overview' | 'people' | 'organization' | 'attendance' | 'company';
 export type EmployeeSection = 'attendance' | 'profile';
 
+const workspaceNavGlyphs: Record<WorkspaceSection, string> = {
+  overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  people: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m18 0v-2a4 4 0 0 0-3-4M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm3-4a4 4 0 0 1 0 8',
+  organization: 'M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4m-6 4v-4h12v4',
+  attendance: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 2',
+  company: 'M3 21h18M5 21V4h14v17M9 8h1m4 0h1m-6 4h1m4 0h1m-4 9v-5h2v5',
+};
+
 export interface ShellProps {
   messages: Messages;
   locale: Locale;
@@ -200,6 +208,20 @@ export function AppShell({
                       aria-current={workspaceSection === item.id ? 'page' : undefined}
                       onClick={() => onSelectWorkspaceSection(item.id)}
                     >
+                      <svg
+                        className="dawam-nav-glyph"
+                        aria-hidden="true"
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d={workspaceNavGlyphs[item.id]} />
+                      </svg>
                       <span>{item.label}</span>
                     </button>
                   </li>
@@ -242,7 +264,7 @@ export function AppShell({
         data-shell={role ?? 'auth'}
       >
         <header className="topbar glass-surface">
-          <div className="dawam-brand-mark" style={{ borderBlockEnd: 'none', paddingBlockEnd: 0 }}>
+          <div className="dawam-brand-mark">
             <div className="dawam-brand-avatar" aria-hidden="true">
               {avatarInitial}
             </div>
@@ -253,7 +275,7 @@ export function AppShell({
                   ? `${branchDisplayName ?? messages.defaultBranchFallback} · ${roleLabel(sessionActor.role, messages)}`
                   : messages.appSubtitleUnauth}
               </p>
-              <div className="status-bar" style={{ marginBlockStart: '0.5rem' }}>
+              <div className="status-bar">
                 <StatusPill variant={isOnline ? 'ok' : 'warn'}>
                   {isOnline ? messages.onlineStatus : messages.offlineStatus}
                 </StatusPill>
@@ -266,7 +288,7 @@ export function AppShell({
             </div>
           </div>
 
-          <div className="dawam-utility-controls" style={{ justifyContent: 'flex-end' }}>
+          <div className="dawam-utility-controls">
             <PreferenceControls
               messages={messages}
               locale={locale}

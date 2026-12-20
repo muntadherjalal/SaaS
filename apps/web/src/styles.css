@@ -13,7 +13,6 @@ body {
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.55;
-  overflow-x: clip;
 }
 
 .sr-only {
@@ -38,6 +37,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2) var(--space-4);
+  overflow-wrap: anywhere;
 }
 
 .demo-ribbon strong {
@@ -57,7 +57,7 @@ body {
   border-radius: var(--radius-panel);
   padding: var(--space-4);
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
 }
 
@@ -82,7 +82,7 @@ body {
 
 .controls-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: var(--space-3);
   align-items: end;
 }
@@ -106,7 +106,7 @@ body {
   inline-size: 100%;
   min-block-size: 44px;
   padding: 0.5rem 0.75rem;
-  border: 1px solid var(--divider);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-control);
   background: var(--surface);
   color: var(--text);
@@ -224,7 +224,7 @@ body {
 
 .main-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
 }
 
@@ -294,7 +294,10 @@ body {
   align-items: center;
   justify-content: center;
   gap: 0.4rem;
-  white-space: nowrap;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  text-align: center;
+  transition: background-color var(--motion-control), box-shadow var(--motion-control);
 }
 
 .btn:disabled {
@@ -305,6 +308,7 @@ body {
 .btn-primary {
   background: var(--accent);
   color: var(--on-accent);
+  box-shadow: inset 0 1px 0 #ffffff35, 0 2px 5px #102e4326;
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -334,6 +338,7 @@ body {
   inline-size: 100%;
   max-inline-size: 100%;
   overflow-x: auto;
+  overscroll-behavior-inline: contain;
   border-radius: var(--radius-sm);
   border: 1px solid var(--divider);
 }
@@ -351,7 +356,8 @@ td {
   padding: 0.65rem 0.75rem;
   border-block-end: 1px solid var(--divider);
   vertical-align: top;
-  overflow-wrap: anywhere;
+  min-inline-size: 5.5rem;
+  overflow-wrap: break-word;
 }
 
 th {
@@ -374,7 +380,7 @@ tbody tr:last-child td {
 
 .metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
   gap: var(--space-3);
 }
 
@@ -422,7 +428,7 @@ tbody tr:last-child td {
 
 .detail-list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: var(--space-3);
   margin: 0;
 }
@@ -463,4 +469,54 @@ tbody tr:last-child td {
   color: var(--muted);
   text-align: center;
   padding: var(--space-2) 0 var(--space-4);
+}
+
+.dawam-login-card {
+  inline-size: min(100%, 28rem);
+  align-self: center;
+  margin-block: clamp(8px, 3vw, 32px);
+  padding: clamp(18px, 4vw, 32px);
+  border-radius: var(--radius-shell);
+  border-block-start: 3px solid var(--brand-teal);
+}
+
+.dawam-login-card .card-header {
+  border: 0;
+  padding-block-end: 0;
+}
+
+.dawam-login-card .card-header h2 {
+  font-size: clamp(1.4rem, 3vw, 1.9rem);
+}
+
+.dawam-login-form {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.dawam-login-form .btn-primary {
+  inline-size: 100%;
+}
+
+.dawam-focused-shell[data-shell='auth'] {
+  max-inline-size: 960px;
+}
+
+.dawam-focused-shell[data-shell='employee'] {
+  max-inline-size: 940px;
+}
+
+.dawam-focused-shell .topbar .dawam-brand-mark {
+  border: 0;
+  padding: 0;
+}
+
+.dawam-focused-shell .topbar .status-bar {
+  margin-block-start: var(--space-2);
+}
+
+@media (min-width: 820px) {
+  .dawam-focused-shell .topbar .dawam-utility-controls {
+    justify-content: flex-end;
+  }
 }
