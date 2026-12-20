@@ -22,7 +22,11 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch(() => {
-  console.error('V4 API startup failed. Check the synthetic mode, fixed loopback settings, and dedicated PostgreSQL migration.');
+main().catch((error: unknown) => {
+  if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'EADDRINUSE') {
+    console.error(`V4 API startup failed. ${apiHost}:${apiPort} is already in use.`);
+  } else {
+    console.error('V4 API startup failed. Check the synthetic mode, fixed loopback settings, and dedicated PostgreSQL migration.');
+  }
   process.exitCode = 1;
 });

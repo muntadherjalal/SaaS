@@ -55,6 +55,7 @@ The actionable question list lives in [Human Decisions Required](HUMAN_DECISIONS
 | INT-003 | Design shared workspace and interoperability | Codex | Done | Released at approval gate | Five design records delivered and linked. Live account checks deferred to approved pilot. |
 | INT-004 | Pilot private repository collaboration | Codex, owner controls merge and account consent | Blocked | Released pending Git ownership fix | [Integration report](PHASE_00_04_INTEGRATION_REPORT.md). Resolve Git preflight before creating the private repository. |
 | DISC-001 | Authorize and scope product discovery | Human owner, specific role holder TBD | Planned | None | Name the decision owner and authorize discovery scope. Await human direction. |
+| MVP-API-001 | Verify V4 API integration and fix confirmed startup defects | Codex | Blocked | Released at handoff | [Task record](MVP_API_001.md). Repeat a fresh exact-port launch when 3003 and 5175 are available. |
 
 For new tasks, add dependencies, required approvals, verification methods and precise path claims in the task record as needed. FND-002 depended on workspace suitability. DISC-001 depends on human authorization.
 
