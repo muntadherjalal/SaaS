@@ -533,3 +533,211 @@
     padding: var(--space-3);
   }
 }
+
+
+/* V4-DESIGN-001 — original Dawam navy / teal visual identity.
+   Keep company accent presets, semantic colors, and accessibility fallbacks intact. */
+:root,
+[data-theme='light'] {
+  --canvas: #f3f6f8;
+  --surface-alt: #f5f8fa;
+  --glass: rgba(255, 255, 255, 0.82);
+  --divider: #dce5e9;
+  --shadow: 0 3px 16px rgba(16, 46, 67, 0.055);
+  --shadow-glass: 0 6px 24px rgba(16, 46, 67, 0.055);
+}
+
+[data-theme='dark'] {
+  --canvas: #101d29;
+  --surface-alt: #253747;
+  --glass: rgba(24, 39, 53, 0.9);
+  --divider: #34485a;
+  --shadow: 0 3px 16px rgba(0, 0, 0, 0.25);
+  --shadow-glass: 0 6px 24px rgba(0, 0, 0, 0.3);
+}
+
+.dawam-workspace {
+  max-inline-size: 1520px;
+  gap: clamp(16px, 2vw, 28px);
+  padding: clamp(16px, 2vw, 28px);
+}
+
+.dawam-workspace .dawam-sidebar {
+  padding: var(--space-5);
+  border-radius: var(--radius-panel);
+}
+
+.dawam-workspace .dawam-brand-avatar {
+  inline-size: 44px;
+  block-size: 44px;
+  border-radius: 14px;
+}
+
+.dawam-workspace .dawam-nav-btn {
+  border-inline-start: 3px solid transparent;
+}
+
+.dawam-workspace .dawam-nav-btn[aria-current='page'] {
+  border-inline-start-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.dawam-workspace .dawam-future-item {
+  font-size: 0.76rem;
+  flex-wrap: wrap;
+}
+
+.dawam-workspace .dawam-main-col {
+  gap: var(--space-5);
+}
+
+.dawam-workspace .btn {
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.dawam-workspace .dawam-nav-list li {
+  min-inline-size: 0;
+}
+
+.dawam-workspace .dawam-utility-bar {
+  box-shadow: var(--shadow-sm);
+}
+
+.dawam-workspace .main-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.dawam-workspace .card {
+  padding: clamp(16px, 2vw, 24px);
+}
+
+.dawam-workspace .card-header h2 {
+  font-size: 1.18rem;
+}
+
+/* A single prominent overview, inspired by the original attendance dashboard.
+   The card still renders the same scoped server-derived values. */
+.dawam-overview-hero {
+  min-inline-size: 0;
+}
+
+.dawam-overview-hero > .card {
+  --text: #ffffff;
+  --muted: #d5e6eb;
+  --divider: #ffffff33;
+  background: radial-gradient(ellipse at 4% 0%, #186661 0%, transparent 66%), #102e43;
+  border: 1px solid #316976;
+  border-radius: 23px;
+  padding: clamp(20px, 3vw, 32px);
+  gap: var(--space-5);
+  color: var(--text);
+  box-shadow: 0 12px 30px rgba(16, 46, 67, 0.16);
+}
+
+.dawam-overview-hero .card-header {
+  border-block-end: 0;
+  padding-block-end: 0;
+}
+
+.dawam-overview-hero .card-header h2 {
+  font-size: clamp(1.3rem, 2vw, 1.7rem);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.dawam-overview-hero .metrics-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.dawam-overview-hero .metric-box {
+  background: #ffffff0c;
+  border: 1px solid #ffffff30;
+  border-radius: 15px;
+  padding: var(--space-4);
+}
+
+.dawam-overview-hero .metric-box .label {
+  color: #d5e6eb;
+  font-size: 0.84rem;
+}
+
+.dawam-overview-hero .metric-box .value {
+  color: #83efd2;
+  font-size: clamp(1.5rem, 2.5vw, 2rem);
+  font-weight: 750;
+  line-height: 1.25;
+}
+
+.dawam-overview-hero .metric-box:first-child .value {
+  color: #ffffff;
+  font-size: 1.15rem;
+  line-height: 1.4;
+}
+
+.dawam-overview-hero .btn-primary {
+  background: #83efd2;
+  color: #102e43;
+}
+
+.dawam-overview-hero .btn-primary:hover:not(:disabled) {
+  background: #a5f8e3;
+}
+
+.dawam-overview-hero .btn-secondary {
+  background: #ffffff12;
+  border-color: #ffffff66;
+  color: #ffffff;
+}
+
+.dawam-overview-hero .btn-secondary:hover:not(:disabled) {
+  background: #ffffff24;
+}
+
+.dawam-overview-hero .btn:focus-visible {
+  outline-color: #83efd2;
+}
+
+@media (max-width: 1050px) {
+  .dawam-overview-hero .metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .dawam-workspace {
+    padding: var(--space-3);
+    gap: var(--space-3);
+  }
+
+  .dawam-workspace .dawam-sidebar {
+    padding: var(--space-3);
+  }
+
+  .dawam-workspace .dawam-main-col {
+    gap: var(--space-3);
+  }
+
+  .dawam-workspace .dawam-nav-btn {
+    white-space: normal;
+  }
+}
+
+@media (max-width: 380px) {
+  .dawam-overview-hero .metrics-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .dawam-overview-hero > .card {
+    background: #102e43;
+  }
+
+  .dawam-overview-hero .metric-box {
+    background: #183b50;
+  }
+}

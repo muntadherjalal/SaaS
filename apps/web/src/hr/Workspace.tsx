@@ -160,70 +160,72 @@ export function Workspace({
 
       {section === 'overview' && (
         <>
-          <Card title={messages.overviewTitle} fullWidth>
-            <p className="muted">{messages.overviewSubtitle}</p>
+          <div className="dawam-overview-hero">
+            <Card title={messages.overviewTitle} fullWidth>
+              <p className="muted">{messages.overviewSubtitle}</p>
 
-            <div className="metrics-grid">
-              <div className="metric-box">
-                <span className="label">{messages.overviewCompanyMetric}</span>
-                <span className="value">
-                  {locked
-                    ? messages.overviewNotLoaded
-                    : (hr.company?.displayName ?? messages.overviewNotLoaded)}
-                </span>
+              <div className="metrics-grid">
+                <div className="metric-box">
+                  <span className="label">{messages.overviewCompanyMetric}</span>
+                  <span className="value">
+                    {locked
+                      ? messages.overviewNotLoaded
+                      : (hr.company?.displayName ?? messages.overviewNotLoaded)}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="label">{messages.overviewPeopleMetric}</span>
+                  <span className="value">
+                    {locked || hr.overviewTotals.employeesTotal === null
+                      ? '—'
+                      : hr.overviewTotals.employeesTotal}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="label">{messages.overviewBranchesMetric}</span>
+                  <span className="value">
+                    {locked || hr.overviewTotals.branchesTotal === null
+                      ? '—'
+                      : hr.overviewTotals.branchesTotal}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="label">{messages.overviewDepartmentsMetric}</span>
+                  <span className="value">
+                    {locked || hr.overviewTotals.departmentsTotal === null
+                      ? '—'
+                      : hr.overviewTotals.departmentsTotal}
+                  </span>
+                </div>
               </div>
-              <div className="metric-box">
-                <span className="label">{messages.overviewPeopleMetric}</span>
-                <span className="value">
-                  {locked || hr.overviewTotals.employeesTotal === null
-                    ? '—'
-                    : hr.overviewTotals.employeesTotal}
-                </span>
-              </div>
-              <div className="metric-box">
-                <span className="label">{messages.overviewBranchesMetric}</span>
-                <span className="value">
-                  {locked || hr.overviewTotals.branchesTotal === null
-                    ? '—'
-                    : hr.overviewTotals.branchesTotal}
-                </span>
-              </div>
-              <div className="metric-box">
-                <span className="label">{messages.overviewDepartmentsMetric}</span>
-                <span className="value">
-                  {locked || hr.overviewTotals.departmentsTotal === null
-                    ? '—'
-                    : hr.overviewTotals.departmentsTotal}
-                </span>
-              </div>
-            </div>
 
-            <div className="btn-row">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => onSelectSection('people')}
-              >
-                {messages.navPeople}
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => onSelectSection('organization')}
-              >
-                {messages.navOrganization}
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => onSelectSection('company')}
-              >
-                {messages.navCompany}
-              </button>
-            </div>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onSelectSection('people')}
+                >
+                  {messages.navPeople}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => onSelectSection('organization')}
+                >
+                  {messages.navOrganization}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => onSelectSection('company')}
+                >
+                  {messages.navCompany}
+                </button>
+              </div>
 
-            <p className="field-hint">{messages.overviewSyntheticNote}</p>
-          </Card>
+              <p className="field-hint">{messages.overviewSyntheticNote}</p>
+            </Card>
+          </div>
 
           {legacyAttendancePanel}
         </>
