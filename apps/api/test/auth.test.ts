@@ -23,7 +23,7 @@ test('login issues a fresh host-only cookie, /me returns the same actor and CSRF
   t.after(() => app.close());
   const loggedIn = await attemptLogin(app, ' EMPLOYEE-3 ');
   assert.equal(loggedIn.statusCode, 200);
-  assert.match(String(loggedIn.headers['set-cookie']), /^dawam_session=[A-Za-z0-9_-]{43}; Max-Age=28800; HttpOnly; SameSite=Strict; Path=\/$/);
+  assert.match(String(loggedIn.headers['set-cookie']), /^dawam_v4_session=[A-Za-z0-9_-]{43}; Max-Age=28800; HttpOnly; SameSite=Strict; Path=\/$/);
   assert.equal(loggedIn.headers['cache-control'], 'no-store');
   assert.equal(loggedIn.headers['access-control-allow-credentials'], undefined);
   assert.equal(loggedIn.headers['access-control-allow-origin'], undefined);
@@ -49,7 +49,7 @@ test('login issues a fresh host-only cookie, /me returns the same actor and CSRF
     headers: { host, origin, cookie: replacement.cookie, 'x-dawam-csrf': replacement.csrf },
   });
   assert.equal(logout.statusCode, 204);
-  assert.equal(logout.headers['set-cookie'], 'dawam_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/');
+  assert.equal(logout.headers['set-cookie'], 'dawam_v4_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/');
   assert.equal(logout.headers['cache-control'], 'no-store');
   assert.equal((await app.inject({ url: meUrl, headers: { host, cookie: replacement.cookie } })).statusCode, 401);
   assert.equal((await app.inject({ url: meUrl, headers: { host, cookie: independent.cookie } })).statusCode, 200);
@@ -59,7 +59,9 @@ test('public health stays loopback-only and protected endpoints fail closed with
   const app = createTestApp();
   t.after(() => app.close());
   assert.deepEqual((await app.inject({ url: '/health', headers: { host } })).json(), { status: 'ok' });
-  assert.equal((await app.inject({ url: '/health', headers: { host: '127.0.0.1:5174' } })).statusCode, 200);
+  assert.equal((await app.inject({ url: '/health', headers: { host: new URL(origin).host } })).statusCode, 200);
+  assert.equal((await app.inject({ url: '/health', headers: { host: '127.0.0.1:3002' } })).statusCode, 403);
+  assert.equal((await app.inject({ url: '/health', headers: { host: '127.0.0.1:5174' } })).statusCode, 403);
   assert.equal((await app.inject({ url: '/health', headers: { host: 'unapproved.invalid' } })).statusCode, 403);
   const { cookie } = await signIn(app, 'employee-1');
   const routes = [
@@ -68,8 +70,8 @@ test('public health stays loopback-only and protected endpoints fail closed with
     ['POST', eventsUrl], ['POST', logoutUrl],
   ] as const;
   for (const [method, url] of routes) {
-    for (const candidate of [undefined, 'dawam_session=malformed', cookie + '; ' + cookie,
-      'dawam_session=' + randomBytes(32).toString('base64url')]) {
+    for (const candidate of [undefined, 'dawam_v4_session=malformed', cookie + '; ' + cookie,
+      'dawam_v4_session=' + randomBytes(32).toString('base64url'), cookie.replace(/^dawam_v4_session=/, 'dawam_session=')]) {
       const response = await app.inject({
         method, url,
         headers: { host, origin, 'x-dawam-demo-actor': 'admin', ...(candidate ? { cookie: candidate } : {}) },
@@ -90,7 +92,7 @@ test('writes require exact Origin, JSON where applicable, and a session-bound CS
   const validHeaders = { host, cookie: first.cookie, 'x-dawam-csrf': first.csrf };
   for (const url of [loginUrl, logoutUrl, eventsUrl]) {
     const payload = url === loginUrl ? { username: 'employee-1', password: testPassword } : url === eventsUrl ? punch() : undefined;
-    for (const supplied of [undefined, 'null', 'http://localhost:5174', 'http://127.0.0.1:5175', origin + '/', origin + ', ' + origin]) {
+    for (const supplied of [undefined, 'null', 'http://localhost:5175', 'http://127.0.0.1:5174', origin + '/', origin + ', ' + origin]) {
       const response = await app.inject({
         method: 'POST', url, headers: { ...validHeaders, ...(supplied ? { origin: supplied } : {}) },
         ...(payload ? { payload } : {}),
@@ -301,16 +303,20 @@ test('KDF admission rejects a third login immediately and releases capacity even
   assert.equal(calls, 3);
 });
 
-test('startup configuration rejects V1 and production modes and sanitizes invalid database URLs', () => {
+test('startup configuration rejects legacy and production settings and sanitizes invalid database URLs', async () => {
   assert.throws(() => assertAuthRuntime({}), /DAWAM_DEMO/);
   assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', NODE_ENV: 'production' }), /non-production/);
   assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', DAWAM_STORAGE: 'memory' }), /PostgreSQL/);
   assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', PORT: '3001' }), /fixed loopback/);
+  assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', PORT: '3002' }), /fixed loopback/);
+  assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', DAWAM_WEB_ORIGIN: 'http://127.0.0.1:5174' }), /fixed loopback/);
   assert.doesNotThrow(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', DAWAM_STORAGE: 'postgres' }));
   const invalid = [
     'invalid-synthetic-secret', 'postgresql://user:synthetic-secret@localhost/dawam_demo',
-    'postgresql://user:synthetic-secret@unapproved.invalid/dawam_demo_auth',
-    'postgresql://user:synthetic-secret@localhost/dawam_demo_auth?host=unapproved.invalid',
+    'postgresql://user:synthetic-secret@localhost/dawam_demo_auth',
+    'postgresql://user:synthetic-secret@localhost/dawam_demo_test_auth',
+    'postgresql://user:synthetic-secret@unapproved.invalid/dawam_demo_v4',
+    'postgresql://user:synthetic-secret@localhost/dawam_demo_v4?host=unapproved.invalid',
     'postgresql://user:synthetic-secret@localhost/dawam_demo_test',
   ];
   for (const url of invalid) {
@@ -319,6 +325,12 @@ test('startup configuration rejects V1 and production modes and sanitizes invali
         error.message.includes('loopback PostgreSQL') && !error.message.includes('synthetic-secret'));
     }
   }
+  const loopback = 'postgresql://user:synthetic-secret@localhost/';
+  const runtime = loopback + 'dawam_demo_v4';
+  const disposable = loopback + 'dawam_demo_test_v4_A1';
+  assert.throws(() => createDemoPool(runtime, true), /approved dedicated loopback/);
+  assert.throws(() => createDemoPool(disposable), /approved dedicated loopback/);
+  await Promise.all([createDemoPool(runtime).end(), createDemoPool(disposable, true).end()]);
 
   for (const script of ['main', 'migrate', 'auth-seed']) {
     const args = ['--experimental-strip-types', 'src/' + script + '.ts'];

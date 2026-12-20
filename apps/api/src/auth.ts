@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { sessionCookie } from './config.ts';
 import { ApiError } from './domain.ts';
 import type { Actor } from './fixtures.ts';
 import { LoginLimits } from './login-limits.ts';
@@ -28,7 +29,7 @@ export interface AuthRepository {
 
 export type AuthenticatedSession = { principal: Principal; csrfToken: string };
 
-export const cookieName = 'dawam_session';
+export const cookieName = sessionCookie;
 export const cookieAttributes = 'HttpOnly; SameSite=Strict; Path=/';
 const usernamePattern = /^[a-z][a-z0-9-]{0,63}$/;
 

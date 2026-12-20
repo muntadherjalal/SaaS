@@ -1,4 +1,5 @@
 import type { AuthRepository, Credentials, NewSession, Principal, Session } from './auth.ts';
+import { runtimeDatabase, testDatabasePattern } from './config.ts';
 import type { SeedAccount } from './fixtures.ts';
 import type { PasswordVerifier } from './password.ts';
 
@@ -22,11 +23,15 @@ function toEvent(row: EventRow): AttendanceEvent {
   return { ...row, receivedAt: row.receivedAt.toISOString() };
 }
 
-async function transaction<T>(pool: Pool, run: (client: PoolClient) => Promise<T>): Promise<T> {
+export async function transaction<T>(
+  pool: Pool, run: (client: PoolClient) => Promise<T>, readOnlySnapshot = false,
+): Promise<T> {
   const client = await pool.connect();
   let discard = false;
   try {
-    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    await client.query(readOnlySnapshot
+      ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'
+      : 'BEGIN ISOLATION LEVEL READ COMMITTED');
     const result = await run(client);
     await client.query('COMMIT');
     return result;
@@ -42,6 +47,8 @@ async function transaction<T>(pool: Pool, run: (client: PoolClient) => Promise<T
   }
 }
 
+const poolDatabases = new WeakMap<Pool, string>();
+
 export function createDemoPool(connectionString: string | undefined, test = false): Pool {
   let url: URL | undefined;
   try {
@@ -49,49 +56,112 @@ export function createDemoPool(connectionString: string | undefined, test = fals
   } catch {
     // URL parser errors can contain the entire connection string.
   }
-  const database = test ? /^\/dawam_demo_test_[a-zA-Z0-9]+$/ : /^\/dawam_demo_auth$/;
+  const database = url?.pathname.slice(1);
   if (
     !url || !connectionString || !['postgres:', 'postgresql:'].includes(url.protocol) ||
     !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
-    !database.test(url.pathname) || /[?#]/.test(connectionString)
+    !database || (test ? !testDatabasePattern.test(database) : database !== runtimeDatabase) ||
+    /[?#]/.test(connectionString)
   ) {
     throw new Error('Use an approved dedicated loopback PostgreSQL database without URL options.');
   }
   try {
     const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: 3_000, max: 5 });
-    pool.on('error', () => console.error('Local V2 PostgreSQL connection failed.'));
+    poolDatabases.set(pool, database);
+    pool.on('error', () => console.error('Local V4 PostgreSQL connection failed.'));
     return pool;
   } catch {
-    throw new Error('Local V2 PostgreSQL configuration is invalid.');
+    throw new Error('Local V4 PostgreSQL configuration is invalid.');
   }
 }
 
-export async function assertAuthSchema(pool: Pool): Promise<void> {
-  await pool.query('SELECT a.username, s.token_digest FROM dawam_demo.auth_accounts a CROSS JOIN dawam_demo.auth_sessions s LIMIT 0');
+export async function assertDemoDatabase(pool: Pool, client: PoolClient | Pool = pool): Promise<void> {
+  const expected = poolDatabases.get(pool);
+  if (!expected) throw new Error('Use an approved dedicated V4 PostgreSQL pool.');
+  const { rows: [row] } = await client.query<{ database: string; superuser: boolean }>(
+    'SELECT current_database() AS database, rolsuper AS superuser FROM pg_roles WHERE rolname = current_user',
+  );
+  if (row?.database !== expected || (expected === runtimeDatabase && row.superuser)) {
+    throw new Error('PostgreSQL did not confirm the configured V4 database and runtime role.');
+  }
+}
+
+export async function assertRuntimeSchema(pool: Pool, client: PoolClient | Pool = pool): Promise<void> {
+  await assertDemoDatabase(pool, client);
+  await client.query(
+    'SELECT a.username, s.token_digest, c.display_name, c.preferred_locale, c.accent, c.version, b.version, ' +
+    'd.id, d.company_id, d.name, d.version, e.department_id, e.job_title, e.version, ' +
+    'h.id, h.company_id, h.actor_username, h.entity_type, h.entity_id, h.action, ' +
+    'h.occurred_at, h.resulting_version, h.changed_fields ' +
+    'FROM dawam_demo.auth_accounts a CROSS JOIN dawam_demo.auth_sessions s CROSS JOIN dawam_demo.companies c ' +
+    'CROSS JOIN dawam_demo.branches b CROSS JOIN dawam_demo.departments d CROSS JOIN dawam_demo.employees e ' +
+    'CROSS JOIN dawam_demo.hr_audit h LIMIT 0',
+  );
+  const { rows: [row] } = await client.query<{ ready: boolean }>(`
+    SELECT NOT EXISTS (
+      SELECT 1 FROM (VALUES
+        ('companies', 'hr_company_locale', 'c'), ('companies', 'hr_company_accent', 'c'),
+        ('companies', 'hr_company_version', 'c'), ('branches', 'hr_branch_version', 'c'),
+        ('departments', 'hr_department_version', 'c'), ('departments', 'departments_pkey', 'p'),
+        ('departments', 'departments_company_id_fkey', 'f'),
+        ('employees', 'hr_employee_version', 'c'), ('employees', 'hr_employee_department', 'f'),
+        ('auth_accounts', 'hr_account_actor', 'u'), ('hr_audit', 'hr_audit_actor', 'f'),
+        ('hr_audit', 'hr_audit_entity_version', 'u'), ('hr_audit', 'hr_audit_entity', 'c'),
+        ('hr_audit', 'hr_audit_action', 'c'), ('hr_audit', 'hr_audit_version', 'c'),
+        ('hr_audit', 'hr_audit_fields', 'c')
+      ) AS required(table_name, constraint_name, kind)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = to_regclass('dawam_demo.' || table_name)
+          AND conname = constraint_name AND contype::text = kind AND convalidated
+      )
+    ) AND NOT EXISTS (
+      SELECT 1 FROM (VALUES ('branches', 'hr_branch_normalized_name'), ('departments', 'hr_department_normalized_name'))
+        AS required(table_name, index_name)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_index
+        WHERE indrelid = to_regclass('dawam_demo.' || table_name)
+          AND indexrelid = to_regclass('dawam_demo.' || index_name) AND indisunique AND indisvalid
+      )
+    ) AND EXISTS (
+      SELECT 1 FROM pg_attribute WHERE attrelid = 'dawam_demo.companies'::regclass
+        AND attname = 'display_name' AND attnotnull AND NOT attisdropped
+    ) AS ready
+  `);
+  if (!row?.ready) throw new Error('The V4 Core HR schema is incomplete. Apply the local migration.');
 }
 
 export async function migrateDemoDatabase(pool: Pool): Promise<void> {
-  const migration = await readFile(new URL('../migrations/001_demo.sql', import.meta.url), 'utf8');
-  const authMigration = await readFile(new URL('../migrations/002_auth.sql', import.meta.url), 'utf8');
-  await transaction(pool, async (client) => {
-    await client.query('SELECT pg_advisory_xact_lock(118005713)');
-    await client.query(migration);
-    await client.query(authMigration);
-    for (const tenant of tenants) {
-      await client.query('INSERT INTO dawam_demo.companies (id) VALUES ($1) ON CONFLICT DO NOTHING', [tenant.id]);
-      await client.query(
-        'INSERT INTO dawam_demo.branches (company_id, id, name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
-        [tenant.id, tenant.branch.id, tenant.branch.name],
-      );
-    }
-    for (const employee of employees) {
-      await client.query(
-        'INSERT INTO dawam_demo.employees (company_id, id, branch_id, display_name, pay_policy, pay_rate) ' +
-        'VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING',
-        [employee.companyId, employee.id, employee.branchId, employee.displayName, employee.payPolicy.kind, employee.payPolicy.rate],
-      );
-    }
-  });
+  await transaction(pool, (client) => applyDemoMigrations(pool, client));
+}
+
+// The caller owns the open transaction, including rollback on any failure.
+export async function applyDemoMigrations(pool: Pool, client: PoolClient): Promise<void> {
+  await assertDemoDatabase(pool, client);
+  await client.query('SELECT pg_advisory_xact_lock(118005713)');
+  for (const file of ['001_demo.sql', '002_auth.sql', '003_core_hr.sql']) {
+    await client.query(await readFile(new URL('../migrations/' + file, import.meta.url), 'utf8'));
+  }
+  for (const tenant of tenants) {
+    const displayName = tenant.id === 'company-1' ? 'Synthetic Company 1' : 'Synthetic Company 2';
+    await client.query(
+      'INSERT INTO dawam_demo.companies (id, display_name, preferred_locale, accent, version) ' +
+      "VALUES ($1, $2, 'ar', 'blue', 1) ON CONFLICT (id) DO NOTHING",
+      [tenant.id, displayName],
+    );
+    await client.query(
+      'INSERT INTO dawam_demo.branches (company_id, id, name) VALUES ($1, $2, $3) ON CONFLICT (company_id, id) DO NOTHING',
+      [tenant.id, tenant.branch.id, tenant.branch.name],
+    );
+  }
+  for (const employee of employees) {
+    await client.query(
+      'INSERT INTO dawam_demo.employees (company_id, id, branch_id, display_name, pay_policy, pay_rate) ' +
+      'VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (company_id, id) DO NOTHING',
+      [employee.companyId, employee.id, employee.branchId, employee.displayName, employee.payPolicy.kind, employee.payPolicy.rate],
+    );
+  }
+  await assertRuntimeSchema(pool, client);
 }
 
 export class PostgresRepository implements AttendanceRepository {
@@ -203,14 +273,21 @@ export class PostgresAuthRepository implements AuthRepository {
   }
 
   async insertAccount(account: SeedAccount, password: PasswordVerifier): Promise<boolean> {
-    const result = await this.pool.query(
-      'INSERT INTO dawam_demo.auth_accounts ' +
-      '(username, role, company_id, branch_id, employee_id, password_version, password_salt, password_verifier) ' +
-      'VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (username) DO NOTHING',
-      [account.id, account.role, account.companyId, account.branchId, account.employeeId ?? null,
-        password.version, password.salt, password.verifier],
-    );
-    return result.rowCount === 1;
+    const client = await this.pool.connect();
+    try {
+      // The existing seed entry point must confirm the connected database before inserting.
+      await assertDemoDatabase(this.pool, client);
+      const result = await client.query(
+        'INSERT INTO dawam_demo.auth_accounts ' +
+        '(username, role, company_id, branch_id, employee_id, password_version, password_salt, password_verifier) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (username) DO NOTHING',
+        [account.id, account.role, account.companyId, account.branchId, account.employeeId ?? null,
+          password.version, password.salt, password.verifier],
+      );
+      return result.rowCount === 1;
+    } finally {
+      client.release();
+    }
   }
 
   async findCredentials(username: string): Promise<Credentials | undefined> {

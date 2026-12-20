@@ -5,8 +5,12 @@ import { test } from 'node:test';
 import type { Pool } from 'pg';
 import { createApp } from '../src/app.ts';
 import { findSeedAccount } from '../src/fixtures.ts';
+import { PostgresHrRepository } from '../src/hr/postgres.ts';
 import { hashPassword } from '../src/password.ts';
-import { createDemoPool, migrateDemoDatabase, PostgresAuthRepository, PostgresRepository } from '../src/postgres.ts';
+import {
+  applyDemoMigrations, assertDemoDatabase, assertRuntimeSchema, createDemoPool, migrateDemoDatabase,
+  PostgresAuthRepository, PostgresRepository, transaction,
+} from '../src/postgres.ts';
 import { testPassword } from './auth-memory.ts';
 import { api, attemptLogin, capture, host, origin, punch, read, signIn } from './helpers.ts';
 
@@ -26,21 +30,76 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
     await Promise.all([pool.end(), secondPool.end()]);
   });
 
-  const fresh = await pool.query<{ fresh: boolean }>("SELECT to_regnamespace('dawam_demo') IS NULL AS fresh");
-  assert.equal(fresh.rows[0]?.fresh, true, 'Point the integration test at a fresh, disposable synthetic database.');
-  await pool.query(await readFile(new URL('../migrations/001_demo.sql', import.meta.url), 'utf8'));
-  await pool.query("INSERT INTO dawam_demo.companies VALUES ('company-2')");
-  await pool.query("INSERT INTO dawam_demo.branches VALUES ('company-2', 'branch-2', 'Synthetic Branch 2')");
+  await assertDemoDatabase(pool);
+  await assertFreshDatabase(pool);
+  await assert.rejects(assertRuntimeSchema(pool), { code: '42P01' });
+  await t.test('fresh migration, readiness, and exact database identity', async () => {
+    const otherName = new URL(url!);
+    otherName.pathname += 'mismatch';
+    const mismatchedPool = createDemoPool(otherName.toString(), true);
+    try {
+      await transaction(pool, async (client) => {
+        await assert.rejects(applyDemoMigrations(mismatchedPool, client), /configured V4 database/);
+      });
+    } finally {
+      await mismatchedPool.end();
+    }
+    await rollBackProbe(pool, async (client) => {
+      await applyDemoMigrations(pool, client);
+      const { rows } = await client.query(
+        'SELECT id, display_name, preferred_locale, accent, version FROM dawam_demo.companies ORDER BY id',
+      );
+      assert.deepEqual(rows, [
+        { id: 'company-1', display_name: 'Synthetic Company 1', preferred_locale: 'ar', accent: 'blue', version: 1 },
+        { id: 'company-2', display_name: 'Synthetic Company 2', preferred_locale: 'ar', accent: 'blue', version: 1 },
+      ]);
+      await client.query('ALTER TABLE dawam_demo.employees DROP CONSTRAINT hr_employee_department');
+      await assert.rejects(assertRuntimeSchema(pool, client), /Core HR schema is incomplete/);
+    });
+    await assertFreshDatabase(pool);
+  });
+
+  for (const file of ['001_demo.sql', '002_auth.sql']) {
+    await pool.query(await readFile(new URL('../migrations/' + file, import.meta.url), 'utf8'));
+  }
+  await assert.rejects(assertRuntimeSchema(pool), { code: '42P01' });
+  await pool.query("INSERT INTO dawam_demo.companies (id) VALUES ('company-2')");
   await pool.query(
-    "INSERT INTO dawam_demo.employees VALUES ('company-2', 'employee-3', 'branch-2', 'Synthetic Employee 3', 'hourly', 4000)",
+    "INSERT INTO dawam_demo.branches (company_id, id, name) VALUES ('company-2', 'branch-2', 'Existing Branch 2')",
+  );
+  await pool.query(
+    'INSERT INTO dawam_demo.employees (company_id, id, branch_id, display_name, pay_policy, pay_rate) ' +
+    "VALUES ('company-2', 'employee-3', 'branch-2', 'Existing Employee 3', 'hourly', 4123)",
   );
   const oldEmployee = (await repository.listEmployees('company-2'))[0]!;
   const legacy = await repository.capture(oldEmployee, punch({
     employeeId: oldEmployee.id, clientEventId: 'pre-002', kind: 'OUT',
   }), new Date('2026-12-10T22:00:01Z'));
 
-  await migrateDemoDatabase(pool);
+  assert.equal(await auth.insertAccount(findSeedAccount('admin-2')!, await hashPassword(testPassword)), true);
+  const preMigrationSession = await signIn(app, 'admin-2');
+  const sessionBefore = await pool.query(
+    "SELECT * FROM dawam_demo.auth_sessions WHERE username = 'admin-2'",
+  );
+  await t.test('normalized legacy name collision rolls back migration and preserves rows', async () => {
+    await assert.rejects(transaction(pool, async (client) => {
+      await client.query(
+        "INSERT INTO dawam_demo.branches (company_id, id, name) VALUES ('company-2', 'collision', '  existing branch 2  ')",
+      );
+      await applyDemoMigrations(pool, client);
+    }), { code: '23505', message: 'Existing organization names collide within a tenant.' });
+    await assert.rejects(assertRuntimeSchema(pool), { code: '42P01' });
+    assert.deepEqual((await pool.query('SELECT name FROM dawam_demo.branches')).rows, [{ name: 'Existing Branch 2' }]);
+  });
+
+  await Promise.all([migrateDemoDatabase(pool), migrateDemoDatabase(secondPool)]);
+  await assertRuntimeSchema(pool);
   assert.deepEqual(await repository.listEvents('company-2'), [legacy]);
+  assert.deepEqual(await repository.listEmployees('company-2'), [oldEmployee]);
+  assert.deepEqual((await pool.query("SELECT * FROM dawam_demo.auth_sessions WHERE username = 'admin-2'")).rows, sessionBefore.rows);
+  const migratedSession = await secondApp.inject({ url: api + '/auth/me', headers: { host, cookie: preMigrationSession.cookie } });
+  assert.equal(migratedSession.statusCode, 200);
+  assert.equal(migratedSession.json().csrfToken, preMigrationSession.csrf);
   await assertAccountConstraints(pool, auth);
   await migrateDemoDatabase(secondPool);
   assert.equal((await repository.listEmployees('company-1')).length, 2);
@@ -150,7 +209,160 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
     headers: { host, origin, cookie: active.cookie, 'x-dawam-csrf': active.csrf },
   })).statusCode, 204);
   assert.equal((await me(restarted, active.cookie)).statusCode, 401);
+
+  await t.test('Core HR tenant scope, version checks, audit, and migration rerun', async () => {
+    await pool.query("UPDATE dawam_demo.auth_accounts SET role = 'admin' WHERE username = 'admin-2'");
+    await assertHrRepository(pool, secondPool);
+  });
 });
+
+async function assertFreshDatabase(pool: Pool): Promise<void> {
+  const fresh = await pool.query<{ fresh: boolean }>("SELECT to_regnamespace('dawam_demo') IS NULL AS fresh");
+  assert.equal(fresh.rows[0]?.fresh, true, 'Point the integration test at a fresh, disposable synthetic database.');
+}
+
+async function rollBackProbe(pool: Pool, run: Parameters<typeof transaction<void>>[1]): Promise<void> {
+  const finished = new Error('Rollback of the successful verification transaction.');
+  await assert.rejects(transaction(pool, async (client) => {
+    await run(client);
+    throw finished;
+  }), (error) => error === finished);
+}
+
+async function assertHrRepository(pool: Pool, secondPool: Pool): Promise<void> {
+  const hr = new PostgresHrRepository(pool);
+  const otherConnection = new PostgresHrRepository(secondPool);
+  const admin = { companyId: 'company-1', id: 'admin' };
+  const otherAdmin = { companyId: 'company-2', id: 'admin-2' };
+  const page = { page: 1, pageSize: 25 };
+  const missing = { statusCode: 404, code: 'RESOURCE_NOT_FOUND', message: 'The requested resource was not found.' };
+  assert.deepEqual(await hr.getCompany(otherAdmin.companyId), {
+    id: 'company-2', displayName: 'Synthetic Company 2', preferredLocale: 'ar', accent: 'blue', version: 1,
+  });
+  const changes = { displayName: 'شركة تجريبية', preferredLocale: 'en', accent: 'teal', version: 1 } as const;
+  await assert.rejects(hr.updateCompany({ ...admin, id: otherAdmin.id }, changes), { code: 'FORBIDDEN' });
+  const company = await hr.updateCompany(admin, changes);
+  assert.deepEqual(company, { id: admin.companyId, ...changes, version: 2 });
+  assert.deepEqual(await hr.updateCompany(admin, { ...changes, version: 2 }), company);
+  await assert.rejects(hr.updateCompany(admin, changes), { code: 'VERSION_CONFLICT' });
+
+  const sameId = '00000000-0000-4000-8000-000000000020';
+  const branch = await hr.createOrganization(admin, 'branch', { id: sameId, name: 'Shared' });
+  const same = await hr.createOrganization(otherAdmin, 'branch', { id: sameId, name: 'Shared' });
+  assert.deepEqual(same, branch);
+  await assert.rejects(hr.createOrganization(admin, 'branch', branch), { code: 'ID_CONFLICT' });
+  await assert.rejects(hr.createOrganization(admin, 'branch', {
+    id: '00000000-0000-4000-8000-000000000021', name: '  sHaReD  ',
+  }), { code: 'NAME_CONFLICT' });
+  const renameResults = await Promise.allSettled([
+    hr.updateOrganization(admin, 'branch', sameId, { name: 'Renamed A', version: 1 }),
+    otherConnection.updateOrganization(admin, 'branch', sameId, { name: 'Renamed B', version: 1 }),
+  ]);
+  const renamed = renameResults.find((result) => result.status === 'fulfilled');
+  assert.equal(renamed?.value.version, 2);
+  const stale = renameResults.find((result) => result.status === 'rejected');
+  assert.equal(stale?.reason.code, 'VERSION_CONFLICT');
+  assert.deepEqual(await hr.getOrganization(otherAdmin.companyId, 'branch', sameId), same);
+  await assert.rejects(hr.getOrganization(admin.companyId, 'branch', 'branch-2'), missing);
+
+  await pool.query(
+    "UPDATE dawam_demo.branches SET version = 2147483647 WHERE company_id = 'company-1' AND id = 'alternate-branch'",
+  );
+  const capped = await hr.getOrganization(admin.companyId, 'branch', 'alternate-branch');
+  assert.deepEqual(await hr.updateOrganization(admin, 'branch', capped.id, capped), capped);
+  await assert.rejects(hr.updateOrganization(admin, 'branch', capped.id, {
+    name: 'Too Many Versions', version: capped.version,
+  }), { code: 'VERSION_CONFLICT' });
+
+  const races = await Promise.allSettled([
+    hr.createOrganization(admin, 'department', { id: '00000000-0000-4000-8000-000000000030', name: 'Human % Ops' }),
+    otherConnection.createOrganization(admin, 'department', { id: '00000000-0000-4000-8000-000000000031', name: 'human % ops' }),
+  ]);
+  const department = races.find((result) => result.status === 'fulfilled')?.value;
+  assert.ok(department);
+  assert.equal(races.find((result) => result.status === 'rejected')?.reason.code, 'NAME_CONFLICT');
+  const foreign = await hr.createOrganization(otherAdmin, 'department', {
+    id: '00000000-0000-4000-8000-000000000032', name: 'Human % Ops',
+  });
+  assert.deepEqual(await hr.listOrganization(admin.companyId, 'department', { ...page, q: ' % ', page: 2 }), {
+    items: [], total: 1, page: 2, pageSize: 25,
+  });
+  assert.deepEqual(await hr.listOrganization(admin.companyId, 'department', { ...page, q: '_' }), { ...page, items: [], total: 0 });
+  await assert.rejects(hr.updateOrganization(admin, 'department', foreign.id, { name: 'Denied', version: 1 }), missing);
+
+  const employee = await hr.getEmployee(admin.companyId, 'employee-1');
+  assert.deepEqual(employee, {
+    id: 'employee-1', displayName: 'Synthetic Employee 1', branchId: 'branch-1',
+    departmentId: null, jobTitle: null, version: 1,
+  });
+  await assert.rejects(hr.getEmployee(admin.companyId, 'employee-3'), missing);
+  const profile = { displayName: 'موظف تجريبي', jobTitle: 'Ops_Lead', departmentId: department.id, version: 1 };
+  await assert.rejects(hr.updateEmployee(admin, employee.id, { ...profile, departmentId: foreign.id }), missing);
+  await assert.rejects(hr.updateEmployee(admin, employee.id, { ...profile, departmentId: 'missing-department' }), missing);
+  await assert.rejects(pool.query(
+    "UPDATE dawam_demo.employees SET department_id = $1 WHERE company_id = 'company-1' AND id = 'employee-1'",
+    [foreign.id],
+  ), { code: '23503', constraint: 'hr_employee_department' });
+  for (const query of [{ branchId: 'branch-2' }, { departmentId: foreign.id }, { departmentId: 'missing-department' }]) {
+    await assert.rejects(hr.listEmployees(admin.companyId, { ...page, ...query }), missing);
+  }
+  const assigned = await hr.updateEmployee(admin, employee.id, profile);
+  assert.deepEqual(assigned, { ...employee, ...profile, version: 2 });
+  assert.deepEqual(await hr.listEmployees(admin.companyId, { ...page, q: 'OPS_', branchId: 'branch-1', departmentId: department.id }),
+    { ...page, items: [assigned], total: 1 });
+  assert.deepEqual(await hr.listEmployees(admin.companyId, { ...page, q: '%' }), { ...page, items: [], total: 0 });
+  assert.deepEqual(await hr.listEmployees(admin.companyId, { ...page, q: 'موظف' }), { ...page, items: [assigned], total: 1 });
+  assert.deepEqual(await hr.updateEmployee(admin, employee.id, assigned), assigned);
+  await assert.rejects(hr.updateEmployee(admin, employee.id, profile), { code: 'VERSION_CONFLICT' });
+
+  const auditProbe = 'INSERT INTO dawam_demo.hr_audit ' +
+    '(company_id, actor_username, entity_type, entity_id, action, resulting_version, changed_fields) ' +
+    "VALUES ('company-1', $1, 'employee', 'employee-1', 'update', 3, $2)";
+  await assert.rejects(pool.query(auditProbe, ['admin-2', ['departmentId']]), { code: '23503', constraint: 'hr_audit_actor' });
+  for (const fields of [[], ['payRate'], ['departmentId', 'departmentId'], [null]]) {
+    await assert.rejects(pool.query(auditProbe, ['admin', fields]), { code: '23514', constraint: 'hr_audit_fields' });
+  }
+  await pool.query(auditProbe, ['admin', ['departmentId']]);
+  await assert.rejects(hr.updateEmployee(admin, employee.id, { ...assigned, departmentId: null }), {
+    code: '23505', constraint: 'hr_audit_entity_version',
+  });
+  assert.deepEqual(await hr.getEmployee(admin.companyId, employee.id), assigned);
+  await pool.query(
+    "DELETE FROM dawam_demo.hr_audit WHERE company_id = 'company-1' AND entity_type = 'employee' " +
+    "AND entity_id = 'employee-1' AND resulting_version = 3",
+  );
+  const cleared = await hr.updateEmployee(admin, employee.id, { ...assigned, departmentId: null, jobTitle: null });
+  assert.deepEqual(cleared, { ...assigned, departmentId: null, jobTitle: null, version: 3 });
+  const auditRows = () => pool.query(
+    'SELECT company_id, actor_username, entity_type, entity_id, action, resulting_version, changed_fields ' +
+    'FROM dawam_demo.hr_audit ORDER BY company_id, entity_type, entity_id, resulting_version',
+  );
+  const { rows: auditBefore } = await auditRows();
+  assert.equal(auditBefore.length, 8);
+  assert.deepEqual(auditBefore.filter((row) => row.entity_type === 'employee').map((row) => ({
+    actor: row.actor_username, action: row.action, version: row.resulting_version, fields: row.changed_fields,
+  })), [
+    { actor: 'admin', action: 'update', version: 2, fields: ['displayName', 'departmentId', 'jobTitle'] },
+    { actor: 'admin', action: 'update', version: 3, fields: ['departmentId', 'jobTitle'] },
+  ]);
+  await migrateDemoDatabase(secondPool);
+  assert.deepEqual(await otherConnection.getCompany(admin.companyId), company);
+  assert.deepEqual(await otherConnection.getOrganization(admin.companyId, 'branch', sameId), renamed?.value);
+  assert.deepEqual(await otherConnection.getOrganization(otherAdmin.companyId, 'branch', 'branch-2'), {
+    id: 'branch-2', name: 'Existing Branch 2', version: 1,
+  });
+  assert.deepEqual(await otherConnection.getEmployee(admin.companyId, employee.id), cleared);
+  assert.deepEqual((await auditRows()).rows, auditBefore);
+  const { rows: [pay] } = await pool.query(
+    "SELECT pay_policy, pay_rate FROM dawam_demo.employees WHERE company_id = 'company-1' AND id = 'employee-1'",
+  );
+  assert.deepEqual(pay, { pay_policy: 'monthly', pay_rate: 750_000 });
+  const { rows: [counts] } = await pool.query(
+    'SELECT (SELECT count(*)::integer FROM dawam_demo.employees) AS employees, ' +
+    '(SELECT count(*)::integer FROM dawam_demo.auth_accounts) AS accounts',
+  );
+  assert.deepEqual(counts, { employees: 3, accounts: 7 });
+}
 
 async function assertAccountConstraints(pool: Pool, auth: PostgresAuthRepository): Promise<void> {
   const verifier = await hashPassword(testPassword);
@@ -167,11 +379,13 @@ async function assertAccountConstraints(pool: Pool, auth: PostgresAuthRepository
   }
   await assert.rejects(probe(['employee-1', 'employee', 'company-2', 'branch-2', 'employee-1']), { code: '23503' });
   await assert.rejects(probe(['employee-1', 'employee', 'company-1', 'branch-2', 'employee-1']), { code: '23503' });
-  await pool.query("INSERT INTO dawam_demo.branches VALUES ('company-1', 'alternate-branch', 'Synthetic Alternate Branch')");
+  await pool.query(
+    "INSERT INTO dawam_demo.branches (company_id, id, name) VALUES ('company-1', 'alternate-branch', 'Synthetic Alternate Branch')",
+  );
   await assert.rejects(probe(['employee-1', 'employee', 'company-1', 'alternate-branch', 'employee-1']), { code: '23503' });
 
   for (const username of ['admin', 'accountant', 'employee-1', 'employee-2', 'kiosk', 'employee-3', 'admin-2']) {
-    assert.equal(await auth.insertAccount(findSeedAccount(username)!, verifier), true);
+    assert.equal(await auth.insertAccount(findSeedAccount(username)!, verifier), username !== 'admin-2');
   }
   const replacement = await hashPassword('synthetic-replacement-only');
   assert.equal(await auth.insertAccount(findSeedAccount('employee-1')!, replacement), false);

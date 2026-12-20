@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import type { FastifyInstance } from 'fastify';
 import { createApp } from '../src/app.ts';
-import { browserOrigin } from '../src/config.ts';
+import { apiHost, apiPort, browserOrigin } from '../src/config.ts';
 import type { EventInput } from '../src/domain.ts';
 import { MemoryRepository } from '../src/repository.ts';
 import { MemoryAuthRepository, testPassword } from './auth-memory.ts';
 
 export const api = '/api/v1';
-export const host = '127.0.0.1:3002';
+export const host = `${apiHost}:${apiPort}`;
 export const origin = browserOrigin;
 
 export function createTestApp(repository = new MemoryRepository()) {
