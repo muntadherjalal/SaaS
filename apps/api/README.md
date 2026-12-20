@@ -27,7 +27,8 @@ Migration applies the attendance, authentication, and Core HR schemas in a singl
 ## Contract behavior
 
 - `GET /health` is public. `POST /api/v1/auth/login` takes JSON credentials and returns the current actor and CSRF token along with the session cookie. `GET /api/v1/auth/me` returns the current actor and CSRF token for an active session. `POST /api/v1/auth/logout` revokes the session and expires the cookie.
-- Login, logout, and attendance capture require the exact origin `http://127.0.0.1:5175`. Logout and attendance capture require `X-Dawam-CSRF`. Login and capture require JSON. API responses use `Cache-Control: no-store`.
+- Login, logout, and attendance capture require the exact origin `http://127.0.0.1:5175`. Logout requires `X-Dawam-CSRF`. Login and capture require JSON. API responses use `Cache-Control: no-store`.
+- V4 bootstrap, attendance reads, payroll preview, and attendance capture require both the current session's `X-Dawam-CSRF` and the canonical `X-Dawam-HR-Context` bound to the authenticated actor. Web clients must send both headers for these requests.
 - `dawam_v4_session` is host-only, HttpOnly, and SameSite=Strict with Path=/. Session validation enforces eight hours absolute and 30 minutes idle. Login replaces the presented session. Disabling an account revokes all its sessions in the same database transaction. Independently established sessions can coexist. Requests already authorized before revocation may finish.
 - Bootstrap returns the scoped branch and minimal employee directory. Admins and accountants read company attendance and payroll. Kiosks capture `KIOSK` events with `DEMO_PIN` within their configured branch. Employees capture their own `PHONE` events with `DEMO_QR` and read their own attendance and payroll.
 - Capture preserves the submitted event, enforces the tenant-local client event ID, and returns the original record for an identical authorized retry. A changed payload under the same ID returns 409. Unmatched, duplicate, equal-time, and late punches are retained as `REVIEW`.
@@ -57,6 +58,10 @@ Typecheck and build passed at tested code SHA `6a0587fc0b67bf98f17e922dec1d2a771
 
 The final owner-local full suite at that same SHA used a fresh disposable V4 PostgreSQL database and reported **34 passed, 0 failed, 0 skipped, and 0 cancelled**, with exit code 0. The subtest `Core HR HTTP uses PostgreSQL for bound reads, tenant writes, and atomic versioned audit` passed in 910.6031 ms. The coordinator verified the remote tested SHA and recorded the sanitized owner-local evidence. The exact r2 commit and net paths were verified, and all protected files, including migrations 001 and 002, matched the baseline checkout byte for byte. [Issue #17 evidence](https://github.com/muntadherjalal/SaaS/issues/17#issuecomment-7888456442)
 
-The API test-evidence gate is satisfied. V4-003 independent re-review, combined integration verification, and explicit owner merge approval remain pending.
+The API test-evidence gate was satisfied for that tested checkpoint. V4-003 independent re-review, combined integration verification, and explicit owner merge approval remain pending.
+
+## V4-000 r2-A1 API verification
+
+Typecheck and build passed. The local API suite reported **32 passed, 0 failed, 1 skipped, and 0 cancelled**. HTTP regressions exercised missing, duplicate, invalid, and foreign proof, A-to-B-to-A session changes, re-login, role denials, repository isolation, and replay. PostgreSQL was skipped because the disposable database URL was unset. The final owner-local full suite is pending on the r2-A1 commit and requires a new approved disposable database using the procedure above. [Owner-approved r2-A1 addendum](https://github.com/muntadherjalal/SaaS/issues/17#issuecomment-7888675073)
 
 Cookies are scoped by host and path and can be sent to another service on the same host at a different TCP port. Combined browser and proxy verification belongs to the integration gate. The cookie omits Secure for the approved loopback HTTP pilot. An eventual HTTPS design requires Secure. Single-process login limits reset on process restart. A kiosk login establishes a synthetic device-account identity, and DEMO PIN/QR simulate presence verification. MFA, reset, registration, device enrollment, and production deployment are outside this pilot.

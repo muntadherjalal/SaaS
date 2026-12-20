@@ -120,7 +120,8 @@ test('HR proof is required for reads and writes and invalid proof leaves the idl
   // The memory touch itself calls findSession. The route adds one lookup and one touch.
   assert.equal(find.mock.callCount() - previousFinds, 2);
   assert.equal(read.mock.callCount(), 1);
-  assert.equal((await app.inject({ url: api + '/attendance', headers: { host, cookie: renewed.cookie } })).statusCode, 200);
+  errorOf(await app.inject({ url: api + '/attendance', headers: { host, cookie: renewed.cookie } }), 403, 'CSRF_INVALID');
+  assert.equal((await app.inject({ url: api + '/attendance', headers: renewed })).statusCode, 200);
 });
 
 test('HR requires a distinct canonical context and detects changes under the same actor ID', async (t) => {

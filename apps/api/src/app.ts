@@ -114,6 +114,14 @@ export function createApp(
   });
   app.decorateRequest('authSession', null);
 
+  async function bindSessionProof(request: FastifyRequest): Promise<void> {
+    const session = await auth.authenticate(
+      cookieToken(request.headers.cookie), true, distinctHeader(request, 'x-dawam-csrf'),
+    );
+    requireHrContext(distinctHeader(request, 'x-dawam-hr-context'), session.principal);
+    request.authSession = session;
+  }
+
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ApiError) {
       return reply.code(error.statusCode).send({ error: { code: error.code, message: error.message } });
@@ -171,10 +179,7 @@ export function createApp(
           requireOrigin(request);
           requireJson(request);
         }
-        request.authSession = await auth.authenticate(
-          cookieToken(request.headers.cookie), true, distinctHeader(request, 'x-dawam-csrf'),
-        );
-        requireHrContext(distinctHeader(request, 'x-dawam-hr-context'), request.authSession.principal);
+        await bindSessionProof(request);
       });
       registerHrRoutes(hrApi, hr, (request) => sessionOf(request).principal);
     }, { prefix: '/hr' });
@@ -183,9 +188,7 @@ export function createApp(
       protectedApi.addHook('onRequest', async (request) => {
         const write = request.method === 'POST';
         if (write) requireOrigin(request);
-        request.authSession = await auth.authenticate(
-          cookieToken(request.headers.cookie), write, distinctHeader(request, 'x-dawam-csrf'),
-        );
+        await bindSessionProof(request);
         if (write) requireJson(request);
       });
 

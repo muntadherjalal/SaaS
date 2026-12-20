@@ -55,8 +55,7 @@ export async function headers(app: FastifyInstance, actor: string) {
     login = signIn(app, actor);
     clients.set(actor, login);
   }
-  const session = await login;
-  return { host, origin, cookie: session.cookie, 'x-dawam-csrf': session.csrf };
+  return hrHeaders(await login);
 }
 
 export function punch(overrides: Partial<EventInput> = {}): EventInput {
