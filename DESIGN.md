@@ -1,9 +1,20 @@
-# Dawam — Original Adaptive Glass design system
+# Dawam — Apple-inspired Adaptive Liquid Glass
 
-Status: design foundation draft for review, not a replacement for existing CSS or a claim of visual sign-off. Follow [AGENTS.md](AGENTS.md) and [quality gates](design/QUALITY_GATES.md).
+Status: owner-selected Apple-inspired visual direction; foundation draft for review, not a replacement for existing CSS or a claim of final visual sign-off. Follow [AGENTS.md](AGENTS.md) and [quality gates](design/QUALITY_GATES.md).
 
 ## Product and atmosphere
 Dawam is a daily-use HR workspace for managers/accountants, employee self-service and attendance kiosks. Arabic first, equally good English, enterprise-grade clarity, premium restraint. The identity is original Dawam: ink navy, teal, fresh mint, daylight surfaces and quiet depth. Take inspiration from premium operating-system material principles, precise productivity interfaces and trustworthy financial tools; never reproduce a proprietary interface, logo or assets. Avoid generic AI dashboard styling, decorative bento grids, gratuitous gradients, random icons, oversized headings and unnecessary explanatory copy.
+
+## Primary visual direction — owner-approved
+Apple-inspired Liquid Glass is the primary visual reference for Dawam, not merely one candidate or a blur overlay. All new artboards and visual changes must use it as their starting direction, while developing an original web-native HR product. Apple’s guidance is useful for hierarchy, material behavior, legibility and adaptive controls; other products are secondary workflow references, not competing aesthetics.
+
+- Distinct functional layer: restrained translucent floating navigation and contextual controls over a calm, mostly solid content layer. Never glass every card, table, metric or form.
+- Material behavior: adaptive tint, subtle edge highlights, depth and contrast appropriate to the background; use an opaque alternative when transparency cannot maintain legibility. Avoid indiscriminate blur, excessive glow, decorative refraction and expensive effects.
+- Precision: cohesive control shapes, careful spacing and typography, predictable states, minimal chrome and purposeful motion. UI should feel refined at desktop and mobile, not imitate a specific Apple screen.
+- Native-inspired interaction on the web: keyboard, pointer, touch, accessible focus, consistent state feedback and reduced-motion/transparency alternatives. Do not claim native SwiftUI/UIKit/AppKit materials; implement original web equivalents and verify performance.
+- Visual review: approve an editable Login + Overview pair in light/dark and RTL/LTR before expanding the system; review against actual app render and existing data contracts. No proprietary Apple logos, copied UI, typeface assets or identical compositions.
+
+Primary sources: [Apple HIG — Materials](https://developer.apple.com/design/human-interface-guidelines/materials), [Apple Liquid Glass overview](https://developer.apple.com/documentation/TechnologyOverviews/liquid-glass), [Apple Design Resources](https://developer.apple.com/design/resources/). Community reference: [Apple DESIGN.md](https://getdesign.md/apple/design-md). Use as research, not as a copy or asset license.
 
 ## Color and tokens
 B3 reference anchors from the approved handoff (not yet a new runtime theme):
