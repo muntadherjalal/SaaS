@@ -1,6 +1,5 @@
 import { FormEvent, useState } from 'react';
 import { MESSAGES, Messages } from '../ui/i18n';
-import { StatusPill } from '../ui/primitives';
 
 export type LoginErrorKind = 'invalid' | 'locked' | 'network' | 'offline_cold_load' | 'session_expired';
 
@@ -54,9 +53,6 @@ export function LoginForm({
     >
       <div className="card-header">
         <h2 id="login-title">{messages.loginTitle}</h2>
-        <StatusPill variant={isOnline ? 'ok' : 'warn'}>
-          {isOnline ? messages.onlineStatus : messages.offlineStatus}
-        </StatusPill>
       </div>
 
       <p className="muted">{messages.loginIntro}</p>

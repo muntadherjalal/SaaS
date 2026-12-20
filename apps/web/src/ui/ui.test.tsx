@@ -132,10 +132,10 @@ describe('V4-002a UI Theme, Locale, Primitives, and Role Shells', () => {
   it('renders Workspace shell for admin/accountant, Employee shell for employee, and Kiosk shell for kiosk without persona switching', async () => {
     const adminApi = new FixtureDawamApi('admin');
     const { unmount } = render(<App injectedApi={adminApi} injectedOutbox={freshOutbox('shell-admin')} />);
-    expect(await screen.findByRole('navigation', { name: getMessages('ar').navWorkspaceLabel })).toBeInTheDocument();
+    const navigation = await screen.findByRole('navigation', { name: getMessages('ar').navWorkspaceLabel });
+    expect(navigation).toBeInTheDocument();
     expect(document.querySelector('[data-shell="workspace"]')).not.toBeNull();
-    // Explicit future-module not-available notices shown
-    expect(screen.getAllByText(getMessages('ar').futureNotAvailableBadge).length).toBeGreaterThanOrEqual(1);
+    expect(navigation.querySelectorAll('li')).toHaveLength(5);
     unmount();
 
     const empApi = new FixtureDawamApi('employee-1');

@@ -70,7 +70,7 @@ describe('Dawam V2-002 App', () => {
     await user.type(screen.getByLabelText(/كلمة المرور/), 'synthetic-pass-12345');
     await user.click(screen.getByRole('button', { name: /^تسجيل الدخول$/ }));
 
-    expect(await screen.findByText(/جلسة موثقة \(employee\)/)).toBeInTheDocument();
+    expect(await screen.findByText(/جلسة موثقة · موظف \(employee\)/)).toBeInTheDocument();
     expect(await screen.findByRole('heading', { name: /سجل حضوري المسجل على الخادم/ })).toBeInTheDocument();
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
@@ -221,13 +221,15 @@ describe('Dawam V2-002 App', () => {
     await user.type(screen.getByLabelText(/كلمة المرور/), 'synthetic-pass-12345');
     await user.click(screen.getByRole('button', { name: /^تسجيل الدخول$/ }));
 
-    await screen.findByText(/جلسة موثقة \(employee\)/);
+    await screen.findByDisplayValue('موظف تجريبي ٢ (اصطناعي)');
     // employee-2 must NOT see or replay employee-1's queued item
     expect(postSpy).toHaveBeenCalledTimes(1);
     expect(screen.getByText(/لا توجد أحداث في صندوق الصادر المحلي حالياً/)).toBeInTheDocument();
 
     // Logout employee-2 and log back in as employee-1 -> queued item replays!
-    await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
+    const signOut = screen.getByRole('button', { name: /تسجيل الخروج/ });
+    await waitFor(() => expect(signOut).toBeEnabled());
+    await user.click(signOut);
     await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ });
     await user.type(screen.getByLabelText(/اسم المستخدم/), 'employee-1');
     await user.type(screen.getByLabelText(/كلمة المرور/), 'synthetic-pass-12345');
@@ -581,7 +583,7 @@ describe('Dawam V2-002 App', () => {
     });
 
     // Must detect authority mismatch, discard stale result, and never render leaked cid
-    expect(await screen.findByText(/الجلسة الموثقة: employee-2/)).toBeInTheDocument();
+    expect(await screen.findByDisplayValue('موظف تجريبي ٢ (اصطناعي)')).toBeInTheDocument();
     expect(screen.queryByText('leaked-cross-tab-cid')).not.toBeInTheDocument();
   });
 
@@ -606,7 +608,7 @@ describe('Dawam V2-002 App', () => {
     await user.click(screen.getByRole('button', { name: /تحديث المعاينة/ }));
 
     // Must detect session switch before/after payroll refresh and switch view to employee-2
-    expect(await screen.findByText(/الجلسة الموثقة: employee-2/)).toBeInTheDocument();
+    expect(await screen.findByDisplayValue('موظف تجريبي ٢ (اصطناعي)')).toBeInTheDocument();
     // Must not have published employee-1 payroll under employee-2's session
     expect(payrollSpy).not.toHaveBeenCalledWith('employee-1', expect.anything());
   });
@@ -732,7 +734,7 @@ describe('Dawam V2-002 App', () => {
         });
       });
 
-      expect(await screen.findByText(/الجلسة الموثقة: employee-2/)).toBeInTheDocument();
+      expect(await screen.findByDisplayValue('موظف تجريبي ٢ (اصطناعي)')).toBeInTheDocument();
       expect(screen.queryByText('STALE_PAYROLL_LEAK')).not.toBeInTheDocument();
     } finally {
       Object.defineProperty(globalThis, 'BroadcastChannel', { value: origBC, configurable: true });

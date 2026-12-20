@@ -130,11 +130,6 @@ export function AppShell({
       <span>
         <strong>{messages.demoRibbonBadge}</strong> — {messages.demoRibbonNotice}
       </span>
-      <span>
-        {sessionActor
-          ? `${messages.authenticatedSessionLabel}: ${sessionActor.id} · ${sessionActor.companyId}`
-          : messages.unauthenticatedLabel}
-      </span>
     </div>
   );
 
@@ -146,7 +141,7 @@ export function AppShell({
         </StatusPill>
         {sessionActor && (
           <StatusPill variant="ok">
-            {`${messages.verifiedSessionPrefix} (${sessionActor.role})`}
+            {`${messages.verifiedSessionPrefix} · ${roleLabel(sessionActor.role, messages)}`}
           </StatusPill>
         )}
       </div>
@@ -229,20 +224,6 @@ export function AppShell({
               </ul>
             </nav>
 
-            <div className="dawam-nav-future" aria-label={messages.navFutureGroupTitle}>
-              <p className="dawam-nav-future-title">{messages.navFutureGroupTitle}</p>
-              {[
-                messages.navFutureLeave,
-                messages.navFutureScheduling,
-                messages.navFutureRules,
-                messages.navFutureReports,
-              ].map((label) => (
-                <div key={label} className="dawam-future-item" aria-disabled="true">
-                  <span>{label}</span>
-                  <span>{messages.futureNotAvailableBadge}</span>
-                </div>
-              ))}
-            </div>
           </aside>
 
           <div className="dawam-main-col">
@@ -275,16 +256,16 @@ export function AppShell({
                   ? `${branchDisplayName ?? messages.defaultBranchFallback} · ${roleLabel(sessionActor.role, messages)}`
                   : messages.appSubtitleUnauth}
               </p>
-              <div className="status-bar">
-                <StatusPill variant={isOnline ? 'ok' : 'warn'}>
-                  {isOnline ? messages.onlineStatus : messages.offlineStatus}
-                </StatusPill>
-                {sessionActor && (
-                  <StatusPill variant="ok">
-                    {`${messages.verifiedSessionPrefix} (${sessionActor.role})`}
+              {sessionActor && (
+                <div className="status-bar">
+                  <StatusPill variant={isOnline ? 'ok' : 'warn'}>
+                    {isOnline ? messages.onlineStatus : messages.offlineStatus}
                   </StatusPill>
-                )}
-              </div>
+                  <StatusPill variant="ok">
+                    {`${messages.verifiedSessionPrefix} · ${roleLabel(sessionActor.role, messages)}`}
+                  </StatusPill>
+                </div>
+              )}
             </div>
           </div>
 

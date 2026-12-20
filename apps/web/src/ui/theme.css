@@ -7,22 +7,25 @@
 
 :root,
 [data-theme='light'] {
-  /* Palette tokens (v0.2 light baseline) */
-  --canvas: #edf1f8;
+  color-scheme: light;
+  --canvas: #f2f3f5;
   --surface: #ffffff;
-  --surface-alt: #f5f7fc;
-  --panel: rgba(255, 255, 255, 0.88);
-  --glass: rgba(248, 250, 255, 0.68);
-  --glass-border: rgba(255, 255, 255, 0.72);
-  --text: #172033;
-  --muted: #536278;
-  --divider: #dce4f1;
+  --surface-alt: #f7f8f9;
+  --glass: #ffffffc9;
+  --glass-border: #ffffff;
+  --text: #25282d;
+  --muted: #60666f;
+  --divider: #d8dbe0;
+  --control-bg: #ffffff;
+  --control-text: #25282d;
+  --control-placeholder: #60666f;
+  --control-border: #767b83;
+  --focus: #565b64;
 
-  /* Default company accent: blue */
-  --accent: #3159d9;
-  --accent-hover: #2546b5;
+  --accent: #41454b;
+  --accent-hover: #32353a;
   --on-accent: #ffffff;
-  --accent-soft: #e8edff;
+  --accent-soft: #e8eaed;
 
   /* Semantic status tokens (never overridden by company accent) */
   --success: #116443;
@@ -36,9 +39,9 @@
   --error-border: #f2b7c0;
 
   /* Action secondary accent (for OUT punch distinction) */
-  --action-alt: #b45309;
-  --action-alt-hover: #92400e;
-  --on-action-alt: #ffffff;
+  --action-alt: var(--surface-alt);
+  --action-alt-hover: var(--accent-soft);
+  --on-action-alt: var(--text);
 
   /* Legacy alias mappings so V2 components inherit Adaptive Glass seamlessly */
   --bg: var(--canvas);
@@ -74,12 +77,10 @@
   --focus-ring: 3px;
 
   /* Elevation */
-  --shadow-sm: 0 1px 3px rgba(23, 32, 51, 0.06);
-  --shadow: 0 8px 24px rgba(23, 32, 51, 0.07);
-  --shadow-glass: 0 10px 30px rgba(23, 32, 51, 0.08);
-  --ribbon-bg: #172033;
-  --ribbon-text: #f1f5fc;
-  --ribbon-strong: #ffd387;
+  --shadow-sm: 0 1px 3px #25282d0f;
+  --shadow: 0 8px 24px #25282d12;
+  --shadow-glass: 0 1px 2px #25282d10, 0 14px 38px #25282d14;
+  --motion-control: 160ms ease-out;
 
   /* Typography (local readable system fallbacks; no external CDN) */
   --font-sans: 'IBM Plex Sans Arabic', 'Segoe UI', Tahoma, Arial, system-ui, -apple-system, sans-serif;
@@ -91,21 +92,25 @@
 }
 
 [data-theme='dark'] {
-  --canvas: #141c2b;
-  --surface: #1c2637;
-  --surface-alt: #222e42;
-  --panel: #1c2637ef;
-  --glass: #202b40b8;
-  --glass-border: rgba(255, 255, 255, 0.12);
-  --text: #f1f5fc;
-  --muted: #aab8cc;
-  --divider: #344158;
+  color-scheme: dark;
+  --canvas: #121316;
+  --surface: #1c1e22;
+  --surface-alt: #26292e;
+  --glass: #26292ed4;
+  --glass-border: #404349;
+  --text: #edeef0;
+  --muted: #a8adb4;
+  --divider: #393c42;
+  --control-bg: #26292e;
+  --control-text: #edeef0;
+  --control-placeholder: #a8adb4;
+  --control-border: #6b7078;
+  --focus: #c4c8ce;
 
-  /* Default company accent: blue (dark) */
-  --accent: #83a5ff;
-  --accent-hover: #9bb7ff;
-  --on-accent: #101b32;
-  --accent-soft: #2c3d67;
+  --accent: #d8dbdf;
+  --accent-hover: #edeef0;
+  --on-accent: #121316;
+  --accent-soft: #33373d;
 
   /* Semantic status tokens (dark) */
   --success: #8ee3b2;
@@ -118,16 +123,9 @@
   --error-bg: #452632;
   --error-border: #783b4e;
 
-  --action-alt: #ffc181;
-  --action-alt-hover: #ffd1a1;
-  --on-action-alt: #101b32;
-
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.25);
   --shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
   --shadow-glass: 0 12px 32px rgba(0, 0, 0, 0.38);
-  --ribbon-bg: #0c121e;
-  --ribbon-text: #f1f5fc;
-  --ribbon-strong: #ffd387;
 }
 
 /* Approved Company Accent Presets (Light) */
@@ -308,36 +306,8 @@
 }
 
 .dawam-nav-btn:focus-visible {
-  outline: var(--focus-ring) solid var(--accent);
+  outline: var(--focus-ring) solid var(--focus);
   outline-offset: 2px;
-}
-
-.dawam-nav-future {
-  padding-block-start: var(--space-3);
-  border-block-start: 1px solid var(--divider);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.dawam-nav-future-title {
-  margin: 0;
-  font-size: 0.76rem;
-  font-weight: 700;
-  color: var(--muted);
-}
-
-.dawam-future-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-sm);
-  font-size: 0.82rem;
-  color: var(--muted);
-  background: var(--surface-alt);
-  border: 1px dashed var(--divider);
 }
 
 .dawam-main-col {
@@ -376,7 +346,7 @@
 }
 
 .dawam-select-compact:focus-visible {
-  outline: var(--focus-ring) solid var(--accent);
+  outline: var(--focus-ring) solid var(--focus);
   outline-offset: 2px;
 }
 
@@ -418,7 +388,7 @@
 }
 
 .dawam-tab-btn:focus-visible {
-  outline: var(--focus-ring) solid var(--accent);
+  outline: var(--focus-ring) solid var(--focus);
   outline-offset: 2px;
 }
 
@@ -427,7 +397,7 @@
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: rgba(16, 27, 50, 0.56);
+  background: #1213168f;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -540,11 +510,6 @@
   color: var(--text);
 }
 
-.dawam-workspace .dawam-future-item {
-  font-size: 0.76rem;
-  flex-wrap: wrap;
-}
-
 .dawam-workspace .dawam-main-col {
   gap: var(--space-5);
 }
@@ -575,87 +540,39 @@
   font-size: 1.18rem;
 }
 
-/* A single prominent overview, inspired by the original attendance dashboard.
-   The card still renders the same scoped server-derived values. */
+/* Solid overview surfaces for company data. */
 .dawam-overview-hero {
   min-inline-size: 0;
 }
 
-.dawam-overview-hero > .card {
-  --text: #ffffff;
-  --muted: #d5e6eb;
-  --divider: #ffffff33;
-  background: radial-gradient(ellipse at 4% 0%, #186661 0%, transparent 66%), #102e43;
-  border: 1px solid #316976;
-  border-radius: 23px;
-  padding: clamp(20px, 3vw, 32px);
-  gap: var(--space-5);
-  color: var(--text);
-  box-shadow: 0 12px 30px rgba(16, 46, 67, 0.16);
+.dawam-workspace .dawam-overview-hero > .card {
+  padding: clamp(18px, 3vw, 32px);
+  gap: var(--space-4);
 }
 
-.dawam-overview-hero .card-header {
-  border-block-end: 0;
+.dawam-workspace .dawam-overview-hero .card-header {
+  border: 0;
   padding-block-end: 0;
 }
 
-.dawam-overview-hero .card-header h2 {
-  font-size: clamp(1.3rem, 2vw, 1.7rem);
-  font-weight: 700;
+.dawam-workspace .dawam-overview-hero .card-header h2 {
+  font-size: clamp(1.5rem, 2vw, 1.75rem);
   line-height: 1.3;
 }
 
 .dawam-overview-hero .metrics-grid {
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-3);
-}
-
-.dawam-overview-hero .metric-box {
-  background: #ffffff0c;
-  border: 1px solid #ffffff30;
-  border-radius: 15px;
-  padding: var(--space-4);
-}
-
-.dawam-overview-hero .metric-box .label {
-  color: #d5e6eb;
-  font-size: 0.84rem;
 }
 
 .dawam-overview-hero .metric-box .value {
-  color: #83efd2;
-  font-size: clamp(1.5rem, 2.5vw, 2rem);
-  font-weight: 750;
-  line-height: 1.25;
+  color: var(--text);
+  font-size: clamp(1.25rem, 2vw, 1.75rem);
+  line-height: 1.3;
 }
 
 .dawam-overview-hero .metric-box:first-child .value {
-  color: #ffffff;
-  font-size: 1.15rem;
+  font-size: 1.1rem;
   line-height: 1.4;
-}
-
-.dawam-overview-hero .btn-primary {
-  background: #83efd2;
-  color: #102e43;
-}
-
-.dawam-overview-hero .btn-primary:hover:not(:disabled) {
-  background: #a5f8e3;
-}
-
-.dawam-overview-hero .btn-secondary {
-  background: #ffffff12;
-  border-color: #ffffff66;
-  color: #ffffff;
-}
-
-.dawam-overview-hero .btn-secondary:hover:not(:disabled) {
-  background: #ffffff24;
-}
-
-.dawam-overview-hero .btn:focus-visible {
-  outline-color: #83efd2;
 }
 
 @media (max-width: 1050px) {
@@ -690,58 +607,7 @@
 }
 
 
-/* B3 Liquid Glass materials. Tables and input surfaces remain solid. */
-:root,
-[data-theme='light'] {
-  color-scheme: light;
-  --canvas: #f3f6f8;
-  --surface-alt: #f2f7f8;
-  --text: #102e43;
-  --muted: #486276;
-  --divider: #d3e0e7;
-  --control-border: #6f8594;
-  --glass: #fbfeffc2;
-  --glass-border: #fff;
-  --canvas-glow: #d1f2e9;
-  --canvas-halo: #dce9fa;
-  --shadow: 0 10px 30px #102e430a;
-  --shadow-glass: 0 1px 2px #102e4310, 0 14px 38px #102e4310;
-  --ribbon-bg: #102e43;
-}
-
-[data-theme='dark'] {
-  color-scheme: dark;
-  --canvas: #0b1620;
-  --surface: #152632;
-  --surface-alt: #1c303e;
-  --text: #f1f8fa;
-  --muted: #afc4cf;
-  --divider: #3b5160;
-  --control-border: #718b9b;
-  --glass: #152a38d4;
-  --glass-border: #4c6271;
-  --canvas-glow: #153a3d;
-  --canvas-halo: #213049;
-  --shadow: 0 10px 30px #0004;
-  --shadow-glass: 0 1px 2px #0005, 0 14px 38px #0004;
-  --ribbon-bg: #10212f;
-}
-
-:root {
-  --brand-ink: #102e43;
-  --brand-teal: #087368;
-  --brand-mint: #83efd2;
-  --motion-control: 160ms ease-out;
-}
-
-html > body {
-  min-block-size: 100vh;
-  background:
-    radial-gradient(ellipse at 90% 6%, var(--canvas-glow), transparent 40rem),
-    radial-gradient(ellipse at 4% 58%, var(--canvas-halo), transparent 45rem),
-    var(--canvas);
-}
-
+/* Glass material for navigation and utility controls. */
 .glass-surface {
   background: var(--surface);
   border: 1px solid var(--divider);
@@ -762,13 +628,6 @@ html > body {
 .dawam-sidebar {
   max-block-size: calc(100vh - 2 * var(--space-4));
   overflow-y: auto;
-}
-
-.dawam-workspace .dawam-brand-avatar,
-.dawam-brand-avatar {
-  background: linear-gradient(145deg, var(--brand-teal), var(--brand-ink));
-  color: var(--brand-mint);
-  box-shadow: inset 0 1px 0 #ffffff38, 0 4px 12px #102e4329;
 }
 
 .dawam-nav-btn {
@@ -801,57 +660,14 @@ html > body {
 .dawam-select-compact {
   min-block-size: 44px;
   border-color: var(--control-border);
+  background: var(--control-bg);
+  color: var(--control-text);
 }
 
 .dawam-workspace .dawam-utility-bar,
 .dawam-employee-tabs {
   border-radius: var(--radius-shell);
   box-shadow: var(--shadow-glass);
-}
-
-.dawam-overview-hero > .card {
-  background: var(--brand-ink);
-  gap: var(--space-4);
-}
-
-.dawam-overview-hero .card-header h2 {
-  font-size: clamp(1.4rem, 3vw, 2.2rem);
-  line-height: 1.25;
-}
-
-.dawam-overview-hero .metric-box {
-  background: #1c4053;
-}
-
-.dawam-overview-hero .btn-secondary {
-  background: #214758;
-}
-
-.dawam-overview-hero .btn-secondary:hover:not(:disabled) {
-  background: #31576a;
-}
-
-@media (prefers-reduced-transparency: no-preference) {
-  .dawam-overview-hero > .card {
-    background: radial-gradient(ellipse at top, #17615e, transparent 75%), var(--brand-ink);
-  }
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  html > body {
-    background: var(--canvas);
-  }
-
-  .glass-surface {
-    background: var(--surface);
-    border-color: var(--divider);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-
-  .dawam-overview-hero > .card {
-    background: var(--brand-ink);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

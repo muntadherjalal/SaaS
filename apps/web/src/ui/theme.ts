@@ -4,7 +4,7 @@ export type AccentPreset = 'blue' | 'teal' | 'purple' | 'amber';
 
 export const THEME_STORAGE_KEY = 'dawam_v4_theme';
 export const DEFAULT_THEME_MODE: ThemeMode = 'system';
-export const DEFAULT_ACCENT_PRESET: AccentPreset = 'blue';
+export const DEFAULT_ACCENT_PRESET = null;
 
 export const THEME_MODES: readonly ThemeMode[] = ['system', 'light', 'dark'] as const;
 export const ACCENT_PRESETS: readonly AccentPreset[] = ['blue', 'teal', 'purple', 'amber'] as const;
@@ -59,8 +59,12 @@ export function resolveTheme(mode: ThemeMode, systemTheme: ResolvedTheme): Resol
   return mode === 'system' ? systemTheme : mode;
 }
 
-export function applyDocumentTheme(resolved: ResolvedTheme, accent: AccentPreset): void {
+export function applyDocumentTheme(resolved: ResolvedTheme, accent: AccentPreset | null): void {
   if (typeof document === 'undefined' || !document.documentElement) return;
   document.documentElement.dataset.theme = resolved;
-  document.documentElement.dataset.accent = isAccentPreset(accent) ? accent : DEFAULT_ACCENT_PRESET;
+  if (isAccentPreset(accent)) {
+    document.documentElement.dataset.accent = accent;
+  } else {
+    delete document.documentElement.dataset.accent;
+  }
 }

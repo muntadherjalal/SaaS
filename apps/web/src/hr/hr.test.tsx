@@ -320,7 +320,7 @@ describe('V4-002b Core HR Client, Validation, and Screens', () => {
     // Sign out clears company display name and resets accent back to default blue
     await user.click(screen.getByRole('button', { name: m.logoutAction }));
     await screen.findByRole('heading', { name: m.loginTitle });
-    expect(document.documentElement.dataset.accent).toBe('blue');
+    expect(document.documentElement.dataset.accent).toBeUndefined();
     expect(screen.queryByText(/مجموعة النور التجريبية/)).not.toBeInTheDocument();
   });
 
@@ -646,7 +646,7 @@ describe('V4-002b Core HR Client, Validation, and Screens', () => {
       window.dispatchEvent(new Event('offline'));
     });
     await waitFor(() => {
-      expect(document.documentElement.dataset.accent).toBe('blue');
+      expect(document.documentElement.dataset.accent).toBeUndefined();
       expect(screen.queryByRole('heading', { name: /Al-Noor Synthetic Group/ })).not.toBeInTheDocument();
     });
 
@@ -665,7 +665,7 @@ describe('V4-002b Core HR Client, Validation, and Screens', () => {
     // Logout clears company defaults
     await user.click(screen.getByRole('button', { name: getMessages('ar').logoutAction }));
     await screen.findByRole('heading', { name: getMessages('ar').loginTitle });
-    expect(document.documentElement.dataset.accent).toBe('blue');
+    expect(document.documentElement.dataset.accent).toBeUndefined();
     expect(screen.queryByText(/Al-Noor Synthetic Group/)).not.toBeInTheDocument();
     unmountEmp();
     localStorage.clear();
@@ -738,7 +738,7 @@ describe('V4-002b Core HR Client, Validation, and Screens', () => {
     adminApi.switchServerActorForTest({ id: 'accountant', role: 'accountant', companyId: 'company-1' });
     await user.click(screen.getByRole('button', { name: m.hrVerifyOutcomeBtn }));
 
-    expect(await screen.findByText(/الجلسة الموثقة: accountant/)).toBeInTheDocument();
+    expect(await screen.findByText(/جلسة موثقة · المحاسب \(accountant\)/)).toBeInTheDocument();
     expect(screen.queryByText(new RegExp(droppedId))).not.toBeInTheDocument();
   });
 

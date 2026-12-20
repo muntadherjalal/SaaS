@@ -61,8 +61,6 @@ export interface Messages {
   appSubtitleUnauth: string;
   demoRibbonBadge: string;
   demoRibbonNotice: string;
-  unauthenticatedLabel: string;
-  authenticatedSessionLabel: string;
   footerNote: string;
 
   // Connectivity & session pills
@@ -96,12 +94,6 @@ export interface Messages {
   navAttendance: string;
   navCompany: string;
   navMyProfile: string;
-  navFutureGroupTitle: string;
-  navFutureLeave: string;
-  navFutureScheduling: string;
-  navFutureRules: string;
-  navFutureReports: string;
-  futureNotAvailableBadge: string;
   futureNotAvailableDesc: string;
 
   // Auth states
@@ -264,8 +256,6 @@ const AR_MESSAGES: Messages = {
   appSubtitleUnauth: 'واجهة PWA عربية أولاً (RTL) بمصادقة جلسة الخادم',
   demoRibbonBadge: 'نموذج أولي تجريبي (V4 Core HR)',
   demoRibbonNotice: 'بيانات اصطناعية فقط، بدون بيانات حقيقية أو نشر إنتاجي.',
-  unauthenticatedLabel: 'غير مصادق',
-  authenticatedSessionLabel: 'الجلسة الموثقة',
   footerNote:
     'دوام V4-002 — نموذج أولي تجريبي ببيانات اصطناعية فقط. التوقيتات بتوقيت UTC والمبالغ بالدينار العراقي (IQD).',
 
@@ -296,12 +286,6 @@ const AR_MESSAGES: Messages = {
   navAttendance: 'الحضور والرواتب',
   navCompany: 'إعدادات الشركة',
   navMyProfile: 'ملفي الوظيفي',
-  navFutureGroupTitle: 'وحدات لاحقة (غير متاحة في V4)',
-  navFutureLeave: 'الإجازات',
-  navFutureScheduling: 'الجداول والورديات',
-  navFutureRules: 'محرك القواعد',
-  navFutureReports: 'التقارير المتقدمة',
-  futureNotAvailableBadge: 'غير متاح في V4',
   futureNotAvailableDesc: 'هذه الوحدات مخططة ضمن خارطة الطريق اللاحقة وليست مفعلة في شريحة V4 الاصطناعية.',
 
   checkingTitle: 'التحقق من الجلسة',
@@ -474,8 +458,6 @@ const EN_MESSAGES: Messages = {
   appSubtitleUnauth: 'Arabic-first PWA with server-verified session auth',
   demoRibbonBadge: 'Synthetic Prototype (V4 Core HR)',
   demoRibbonNotice: 'Synthetic data only — no real employee data or production deployment.',
-  unauthenticatedLabel: 'Unauthenticated',
-  authenticatedSessionLabel: 'Verified session',
   footerNote:
     'Dawam V4-002 — synthetic prototype only. Timestamps are UTC and amounts are in Iraqi Dinar (IQD).',
 
@@ -506,12 +488,6 @@ const EN_MESSAGES: Messages = {
   navAttendance: 'Attendance & Payroll',
   navCompany: 'Company Settings',
   navMyProfile: 'My Profile',
-  navFutureGroupTitle: 'Future Modules (Not in V4)',
-  navFutureLeave: 'Leave',
-  navFutureScheduling: 'Scheduling',
-  navFutureRules: 'Rules Engine',
-  navFutureReports: 'Advanced Reports',
-  futureNotAvailableBadge: 'Not available in V4',
   futureNotAvailableDesc: 'These modules are on the future roadmap and are not enabled in the V4 synthetic slice.',
 
   checkingTitle: 'Verifying Session',

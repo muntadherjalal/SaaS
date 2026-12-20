@@ -125,7 +125,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     readStoredLocaleOverride(),
   );
   const [companyPreferredLocale, setCompanyPreferredLocale] = useState<Locale | null>(null);
-  const [companyAccent, setCompanyAccent] = useState<AccentPreset>(DEFAULT_ACCENT_PRESET);
+  const [companyAccent, setCompanyAccent] = useState<AccentPreset | null>(DEFAULT_ACCENT_PRESET);
   const [companyDisplayName, setCompanyDisplayName] = useState<string | null>(null);
 
   const effectiveLocale = useMemo(
