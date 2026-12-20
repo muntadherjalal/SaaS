@@ -182,6 +182,8 @@ export interface Messages {
   hrStartFreshCreateBtn: string;
   hrOutcomeFoundTitle: string;
   hrOutcomeFoundBody: string;
+  hrUpdateOutcomeFoundBody: string;
+  hrWriteInProgressError: string;
   hrOutcomeNotFoundBody: string;
   hrOutcomeSessionEndedBody: string;
 
@@ -388,6 +390,10 @@ const AR_MESSAGES: Messages = {
   hrOutcomeFoundTitle: 'تم العثور على سجل بهذا المعرف على الخادم',
   hrOutcomeFoundBody:
     'يرجى مراجعة بيانات السجل المعروض من الخادم والتأكد مما إذا كان يطابق طلبك قبل بدء عملية إنشاء أخرى.',
+  hrUpdateOutcomeFoundBody:
+    'تم جلب أحدث نسخة من السجل القابل للتعديل من الخادم للمراجعة فقط — وجود السجل لا يثبت أن التعديل السابق قد نُفّذ أو لم يُستبدل بتغيير آخر. يرجى مقارنة القيم والإصدار الحالي قبل إعادة التعديل.',
+  hrWriteInProgressError:
+    'يوجد طلب تعديل موارد بشرية قيد التنفيذ أو غير محسوم النتيجة. يجب إكماله أو التحقق منه وإغلاقه صراحةً قبل إرسال طلب جديد.',
   hrOutcomeNotFoundBody:
     'لم يُعثر على سجل بهذا المعرف على الخادم (404). يمكنك إعادة الإرسال صراحةً بنفس المعرف أو بدء إنشاء جديد.',
   hrOutcomeSessionEndedBody:
@@ -594,6 +600,10 @@ const EN_MESSAGES: Messages = {
   hrOutcomeFoundTitle: 'Record Found on Server for Submitted ID',
   hrOutcomeFoundBody:
     'Review the current server record below to decide whether it matches your submission before starting another create.',
+  hrUpdateOutcomeFoundBody:
+    'Current server record fetched for review only — finding a mutable record does not prove whether your previous update committed or another edit occurred. Compare the current values and version before deciding to edit again.',
+  hrWriteInProgressError:
+    'Another HR write is currently in progress or has an unresolved outcome. Verify and explicitly dismiss it before starting another write.',
   hrOutcomeNotFoundBody:
     'No record with that ID was found on the server (404). You may explicitly submit again with the same ID or start fresh.',
   hrOutcomeSessionEndedBody:

@@ -450,4 +450,38 @@ describe('IndexedDbOutbox (V4 Principal-Scoped)', () => {
     expect(finalStored?.status).toBe('synced');
     expect(finalStored?.claimId).toBeUndefined();
   });
+
+  it('F01 (r2-A1): halts replay and preserves pending status on 409 SESSION_SCOPE_CHANGED instead of marking terminal conflict', async () => {
+    const dbName = uniqueDbName('scope-changed-409');
+    const outbox = new IndexedDbOutbox(dbName);
+    const rec = await outbox.enqueue(SCOPE_EMP1, {
+      employeeId: 'employee-1',
+      kind: 'IN',
+      occurredAt: '2026-12-20T08:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+
+    const scopeChangedApi: DawamApi = {
+      kind: 'api',
+      health: vi.fn(),
+      login: vi.fn(),
+      me: vi.fn(),
+      logout: vi.fn(),
+      bootstrap: vi.fn(),
+      listAttendance: vi.fn(),
+      payrollPreview: vi.fn(),
+      postAttendanceEvent: vi.fn().mockRejectedValue(
+        new ApiClientError('Session scope changed', { status: 409, code: 'SESSION_SCOPE_CHANGED' }),
+      ),
+    };
+
+    const summary = await outbox.flushPending(scopeChangedApi, SCOPE_EMP1);
+    expect(summary.haltedScopeChanged).toBe(true);
+    expect(summary.conflicts).toBe(0);
+
+    const stored = await outbox.get(rec.clientEventId, SCOPE_EMP1);
+    expect(stored?.status).toBe('pending');
+    expect(stored?.attempts).toBe(0);
+  });
 });

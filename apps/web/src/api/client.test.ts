@@ -144,6 +144,16 @@ describe('HttpDawamApi (V2 Auth)', () => {
 
     const fetchMock = vi
       .fn()
+      // 0. Establish initial gen-0 session proof before starting concurrent gen-0 calls
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-initial-gen0',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
       // 1. Stale me() in gen 0
       .mockImplementationOnce(
         () =>
@@ -170,6 +180,7 @@ describe('HttpDawamApi (V2 Auth)', () => {
       );
 
     const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.me();
     const staleMePromise = api.me();
     const staleProtectedPromise = api.listAttendance();
 
@@ -377,5 +388,192 @@ describe('HttpDawamApi (V2 Auth)', () => {
       code: 'NETWORK_ERROR',
       isNetworkError: true,
     });
+  });
+
+  it('F01 (r2-A1): sends X-Dawam-CSRF and canonical X-Dawam-HR-Context on all 4 legacy protected endpoints with no cookie-only fallback', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'kiosk', role: 'kiosk', companyId: 'company-1' },
+            csrfToken: 'csrf-kiosk-a1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'kiosk', role: 'kiosk', companyId: 'company-1' },
+            branch: { id: 'branch-1', name: 'B1' },
+            employees: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ events: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            employeeId: 'employee-1',
+            month: '2026-12',
+            currency: 'IQD',
+            policy: 'monthly',
+            baseAmount: 0,
+            adjustmentsAmount: 0,
+            totalAmount: 0,
+            workedMinutes: 0,
+            warnings: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'e-1',
+            clientEventId: 'cid-k1',
+            employeeId: 'employee-1',
+            kind: 'IN',
+            occurredAt: '2026-12-20T08:00:00.000Z',
+            source: 'KIOSK',
+            verification: 'DEMO_PIN',
+            status: 'ACCEPTED',
+            receivedAt: '2026-12-20T08:00:01.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+
+    // Fail closed with zero fetch calls before verified proof (no cookie-only fallback)
+    await expect(api.bootstrap()).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    await expect(api.listAttendance()).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    await expect(api.payrollPreview('employee-1', '2026-12')).rejects.toMatchObject({
+      status: 401,
+      code: 'AUTH_REQUIRED',
+    });
+    await expect(
+      api.postAttendanceEvent({
+        clientEventId: 'cid-k0',
+        employeeId: 'employee-1',
+        kind: 'IN',
+        occurredAt: '2026-12-20T08:00:00.000Z',
+        source: 'KIOSK',
+        verification: 'DEMO_PIN',
+      }),
+    ).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await api.me();
+    await api.bootstrap();
+    await api.listAttendance();
+    await api.payrollPreview('employee-1', '2026-12');
+    await api.postAttendanceEvent({
+      clientEventId: 'cid-k1',
+      employeeId: 'employee-1',
+      kind: 'IN',
+      occurredAt: '2026-12-20T08:00:00.000Z',
+      source: 'KIOSK',
+      verification: 'DEMO_PIN',
+    });
+
+    for (const callIdx of [1, 2, 3, 4]) {
+      const [, init] = fetchMock.mock.calls[callIdx] as [string, RequestInit];
+      const headers = new Headers(init.headers);
+      expect(headers.get('X-Dawam-CSRF')).toBe('csrf-kiosk-a1');
+      expect(headers.get('X-Dawam-HR-Context')).toBe('["kiosk","company-1","kiosk",null]');
+      expect(init.cache).toBe('no-store');
+      expect(init.credentials).toBe('same-origin');
+    }
+  });
+
+  it('F01 (r2-A1): never borrows another actor or rotated A-B-A proof from concurrent /me results and rejects stale proof', async () => {
+    const fetchMock = vi
+      .fn()
+      // 1. Login as actor A
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-A1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 2. Concurrent /me returns actor B on shared cookie
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-2', role: 'employee', companyId: 'company-1', employeeId: 'employee-2' },
+            csrfToken: 'csrf-B1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 3. Re-login as actor A (A-B-A)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-A1-again',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 4. Concurrent /me returns actor A with rotated token csrf-A2 (A-B-A rotation)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+            csrfToken: 'csrf-A2-rotated',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.login({ username: 'employee-1', password: 'synthetic-password-123' });
+
+    // Stale expectedActor or stale csrfToken fails closed before fetch
+    await expect(
+      api.listAttendance({
+        expectedActor: { id: 'employee-2', role: 'employee', companyId: 'company-1', employeeId: 'employee-2' },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'SESSION_SCOPE_CHANGED' });
+    await expect(api.listAttendance({ csrfToken: 'csrf-stale' })).rejects.toMatchObject({
+      status: 403,
+      code: 'CSRF_INVALID',
+    });
+
+    // Concurrent /me observes actor B -> activeProof is invalidated (NOT overwritten with B's proof!)
+    const meB = await api.me();
+    expect(meB.actor.id).toBe('employee-2');
+    expect(api.getActiveProof()).toBeNull();
+    await expect(api.listAttendance()).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Explicit generation advance + adoptSession binds B cleanly in new generation
+    api.advanceSessionGeneration({ preserveCsrf: 'none' });
+    expect(api.adoptSession(meB)).toBe(true);
+    expect(api.getCsrfToken()).toBe('csrf-B1');
+
+    // Now test A-B-A rotation: activeProof has csrf-A1-again, concurrent /me returns csrf-A2-rotated
+    api.advanceSessionGeneration({ preserveCsrf: 'none' });
+    await api.login({ username: 'employee-1', password: 'synthetic-password-123' });
+    expect(api.getCsrfToken()).toBe('csrf-A1-again');
+
+    const meA2 = await api.me();
+    expect(meA2.csrfToken).toBe('csrf-A2-rotated');
+    // Proof is cleared rather than silently mutating in-place for concurrent callers
+    expect(api.getActiveProof()).toBeNull();
+    await expect(api.bootstrap()).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
   });
 });

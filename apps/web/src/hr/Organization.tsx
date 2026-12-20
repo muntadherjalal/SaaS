@@ -35,6 +35,7 @@ function formatWriteErr(err: ApiClientError, m: Messages): string {
   if (err.status === 409 && err.code === 'NAME_CONFLICT') return m.hrNameConflictBody;
   if (err.status === 409 && err.code === 'VERSION_CONFLICT') return m.hrVersionConflictBody;
   if (err.status === 409 && err.code === 'ID_CONFLICT') return m.hrIdConflictBody;
+  if (err.status === 409 && err.code === 'WRITE_IN_PROGRESS') return m.hrWriteInProgressError;
   return `${err.message} [${err.code}]`;
 }
 
@@ -48,6 +49,7 @@ export interface OrganizationProps {
 export function Organization({ messages, role, hr, isOnline }: OrganizationProps) {
   const canEdit = role === 'admin';
   const locked = !isOnline || hr.connectivityLocked;
+  const writeBlocked = locked || hr.hasUnresolvedWrite;
 
   const [tab, setTab] = useState<OrgTab>('branches');
   const [searchInput, setSearchInput] = useState('');
@@ -137,7 +139,7 @@ export function Organization({ messages, role, hr, isOnline }: OrganizationProps
 
   async function handleCreateSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!canEdit || locked || createBusy) return;
+    if (!canEdit || writeBlocked || createBusy) return;
 
     setCreateError(null);
     setCreateSuccess(null);
@@ -199,7 +201,7 @@ export function Organization({ messages, role, hr, isOnline }: OrganizationProps
 
   async function handleRenameSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!canEdit || !renameTarget || locked || renameBusy) return;
+    if (!canEdit || !renameTarget || writeBlocked || renameBusy) return;
 
     setRenameError(null);
     setRenameValidationError(null);
@@ -340,7 +342,7 @@ export function Organization({ messages, role, hr, isOnline }: OrganizationProps
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={locked || createBusy}
+              disabled={writeBlocked || createBusy}
             >
               {createBusy
                 ? messages.hrSavingBtn
@@ -546,7 +548,7 @@ export function Organization({ messages, role, hr, isOnline }: OrganizationProps
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={renameBusy || locked}
+                disabled={renameBusy || writeBlocked}
               >
                 {renameBusy ? messages.hrSavingBtn : messages.hrSaveBtn}
               </button>

@@ -329,7 +329,7 @@ export function People({ messages, role, hr, isOnline }: PeopleProps) {
             canEdit={canEdit}
             branches={hr.branchLookup}
             departments={hr.departmentLookup}
-            disabled={locked}
+            disabled={locked || hr.hasUnresolvedWrite}
             onSave={handleSaveEmployee}
             onReloadLatest={handleReloadLatest}
             onClose={() => setSelectedEmployee(null)}

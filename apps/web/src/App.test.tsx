@@ -591,6 +591,8 @@ describe('Dawam V2-002 App', () => {
 
     render(<App injectedApi={api} injectedOutbox={freshOutbox('f01-payroll-refresh')} />);
     expect(await screen.findByRole('heading', { name: /معاينة الرواتب التجريبية/ })).toBeInTheDocument();
+    // Wait until initial bootstrap + payroll preview have settled before switching server actor
+    await screen.findAllByText(/د\.ع/);
 
     // Simulate another tab changing server session to kiosk (or employee-2) without broadcast
     api.switchServerActorForTest({
@@ -792,5 +794,226 @@ describe('Dawam V2-002 App', () => {
 
     await user.click(screen.getByRole('button', { name: /التحقق من الجلسة وإعادة التفعيل/ }));
     expect(await screen.findByText('موظف تجريبي ١ (اصطناعي)')).toBeInTheDocument();
+  });
+
+  it('F01 (r2-A1): detects A-B-A same-actor session rotation without BroadcastChannel during payroll refresh and sends proof on kiosk bootstrap', async () => {
+    const origBC = globalThis.BroadcastChannel;
+    Object.defineProperty(globalThis, 'BroadcastChannel', { value: undefined, configurable: true });
+    try {
+      // 1. A-B-A rotation: employee-1 starts with csrf-A1, another tab logs out/in as employee-1 (csrf-A2)
+      let currentServerCsrf = 'csrf-A1';
+      let payrollResolve!: (res: Response) => void;
+      const bootstrapHeadersSeen: Array<{ csrf: string | null; ctx: string | null }> = [];
+
+      const fetchMock = vi.fn().mockImplementation((url: string, init: RequestInit = {}) => {
+        const headers = new Headers(init.headers);
+        if (url === '/api/v1/auth/me') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+                csrfToken: currentServerCsrf,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url === '/api/v1/demo/bootstrap') {
+          bootstrapHeadersSeen.push({
+            csrf: headers.get('X-Dawam-CSRF'),
+            ctx: headers.get('X-Dawam-HR-Context'),
+          });
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+                branch: { id: 'branch-1', name: 'الفرع التجريبي الأول' },
+                employees: [{ id: 'employee-1', displayName: 'موظف ١', companyId: 'company-1', branchId: 'branch-1' }],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url === '/api/v1/attendance') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ events: [] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
+        }
+        if (url.startsWith('/api/v1/payroll/preview')) {
+          if (currentServerCsrf === 'csrf-A1' && !payrollResolve) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  employeeId: 'employee-1',
+                  month: '2026-12',
+                  currency: 'IQD',
+                  policy: 'monthly',
+                  baseAmount: 900000,
+                  adjustmentsAmount: 0,
+                  totalAmount: 900000,
+                  workedMinutes: 0,
+                  warnings: [],
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+              ),
+            );
+          }
+          if (currentServerCsrf === 'csrf-A1-wait') {
+            return new Promise<Response>((resolve) => {
+              payrollResolve = resolve;
+            });
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                employeeId: 'employee-1',
+                month: '2026-12',
+                currency: 'IQD',
+                policy: 'monthly',
+                baseAmount: 950000,
+                adjustmentsAmount: 0,
+                totalAmount: 950000,
+                workedMinutes: 0,
+                warnings: [],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url === '/api/v1/hr/company') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: 'company-1',
+                displayName: 'شركة دوام التجريبية ١',
+                preferredLocale: 'ar',
+                accent: 'blue',
+                version: 1,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      });
+
+      const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+      const user = userEvent.setup();
+      const { unmount } = render(<App injectedApi={api} injectedOutbox={freshOutbox('f01-aba-rotation')} />);
+      await screen.findByRole('heading', { name: /معاينة الرواتب التجريبية/ });
+      await screen.findAllByText(/د\.ع/);
+
+      expect(bootstrapHeadersSeen[0]).toEqual({
+        csrf: 'csrf-A1',
+        ctx: '["employee-1","company-1","employee","employee-1"]',
+      });
+
+      // Trigger standalone payroll refresh, then rotate server session A1 -> B -> A2 mid-flight
+      currentServerCsrf = 'csrf-A1-wait';
+      // Pre-check /me still returns csrf-A1 so payrollPreview dispatches
+      const origMe = api.me.bind(api);
+      vi.spyOn(api, 'me').mockImplementationOnce(async () => ({
+        actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
+        csrfToken: 'csrf-A1',
+      }));
+      await user.click(screen.getByRole('button', { name: /تحديث المعاينة/ }));
+      await waitFor(() => {
+        expect(payrollResolve).toBeDefined();
+      });
+
+      // Server finishes A-B-A rotation to csrf-A2
+      currentServerCsrf = 'csrf-A2';
+      vi.spyOn(api, 'me').mockImplementation(origMe);
+
+      await act(async () => {
+        payrollResolve(
+          new Response(
+            JSON.stringify({
+              employeeId: 'employee-1',
+              month: '2026-12',
+              currency: 'IQD',
+              policy: 'monthly',
+              baseAmount: 123456,
+              adjustmentsAmount: 0,
+              totalAmount: 123456,
+              workedMinutes: 0,
+              warnings: ['ABA_STALE_RESULT'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      });
+
+      // Must discard ABA_STALE_RESULT and adopt csrf-A2 in a fresh generation
+      expect(await screen.findByText(/تم اكتشاف تغير نطاق الجلسة/)).toBeInTheDocument();
+      expect(screen.queryByText('ABA_STALE_RESULT')).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(api.getCsrfToken()).toBe('csrf-A2');
+      });
+      unmount();
+
+      // 2. Kiosk bootstrap sends X-Dawam-CSRF + canonical X-Dawam-HR-Context
+      const kioskHeaders: Array<{ csrf: string | null; ctx: string | null }> = [];
+      const kioskFetch = vi.fn().mockImplementation((url: string, init: RequestInit = {}) => {
+        const headers = new Headers(init.headers);
+        if (url === '/api/v1/auth/me') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                actor: { id: 'kiosk', role: 'kiosk', companyId: 'company-1' },
+                csrfToken: 'csrf-kiosk-boot',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url === '/api/v1/demo/bootstrap') {
+          kioskHeaders.push({
+            csrf: headers.get('X-Dawam-CSRF'),
+            ctx: headers.get('X-Dawam-HR-Context'),
+          });
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                actor: { id: 'kiosk', role: 'kiosk', companyId: 'company-1' },
+                branch: { id: 'branch-1', name: 'الفرع التجريبي الأول' },
+                employees: [],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url === '/api/v1/hr/company') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: 'company-1',
+                displayName: 'شركة دوام التجريبية ١',
+                preferredLocale: 'ar',
+                accent: 'blue',
+                version: 1,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      });
+
+      const kioskApi = new HttpDawamApi('', kioskFetch as unknown as typeof fetch);
+      render(<App injectedApi={kioskApi} injectedOutbox={freshOutbox('f01-kiosk-proof')} />);
+      await screen.findByText(/نطاق الكشك التجريبي/);
+      await waitFor(() => {
+        expect(kioskHeaders[0]).toEqual({
+          csrf: 'csrf-kiosk-boot',
+          ctx: '["kiosk","company-1","kiosk",null]',
+        });
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', { value: origBC, configurable: true });
+    }
   });
 });

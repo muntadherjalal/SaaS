@@ -4,7 +4,13 @@ import {
   isAuthFailureError,
   isSessionScopeChangedError,
 } from '../api/client';
-import { BootstrapActor, DawamApi, isSameActorTuple, normalizeActor } from '../api/types';
+import {
+  AuthSessionResponse,
+  BootstrapActor,
+  DawamApi,
+  isSameActorTuple,
+  normalizeActor,
+} from '../api/types';
 import { createHrClient } from './client';
 import {
   DEFAULT_HR_PAGE_SIZE,
@@ -23,16 +29,21 @@ import {
 
 export type PendingWriteEntity = 'company' | 'branch' | 'department' | 'employee';
 export type PendingWriteAction = 'create' | 'update';
+export type HrReconciledRecord = HrCompany | HrBranch | HrDepartment | HrEmployee;
 
+/**
+ * Minimal non-sensitive recovery metadata retained across connectivity loss.
+ * Sensitive server records (reconciledRecord) are stored separately and ALWAYS cleared on lock.
+ */
 export interface PendingWriteRecovery {
-  entityType: PendingWriteEntity;
-  action: PendingWriteAction;
-  id: string;
-  previousVersion?: number;
-  actorTuple: BootstrapActor;
-  generation: number;
-  status: 'in_flight' | 'unknown' | 'found' | 'not_found';
-  foundRecord?: HrCompany | HrBranch | HrDepartment | HrEmployee;
+  readonly dispatchId: string;
+  readonly entityType: PendingWriteEntity;
+  readonly action: PendingWriteAction;
+  readonly id: string;
+  readonly previousVersion?: number;
+  readonly actorTuple: BootstrapActor;
+  readonly generation: number;
+  readonly status: 'in_flight' | 'unknown' | 'found' | 'not_found';
 }
 
 export interface HrOverviewTotals {
@@ -56,7 +67,7 @@ export interface UseHrOptions {
   isOnline: boolean;
   sessionGenRef: MutableRefObject<number>;
   onAuthFailure: (message?: string) => void;
-  onScopeChanged: (freshActor?: BootstrapActor) => Promise<void>;
+  onScopeChanged: (freshSession?: AuthSessionResponse) => Promise<void>;
   onCompanyLoaded: (company: HrCompany | null) => void;
 }
 
@@ -90,6 +101,9 @@ export interface HrController {
   connectivityLocked: boolean;
   reconnecting: boolean;
   pendingWrite: PendingWriteRecovery | null;
+  /** Volatile server record shown only while unlocked after explicit /me + authorized read. */
+  reconciledRecord: HrReconciledRecord | null;
+  hasUnresolvedWrite: boolean;
   sessionEndedWriteNotice: boolean;
 
   getHrEpoch: () => number;
@@ -151,6 +165,11 @@ export function useHr({
   const ownProfileSeqRef = useRef<number>(0);
   const lookupsSeqRef = useRef<number>(0);
   const reconnectSeqRef = useRef<number>(0);
+  const writeDispatchSeqRef = useRef<number>(0);
+
+  /** Synchronous global single-flight lock + active write identity (prevents overlapping writes). */
+  const writeLockDispatchIdRef = useRef<string | null>(null);
+  const activeWriteRef = useRef<PendingWriteRecovery | null>(null);
 
   const [company, setCompany] = useState<HrCompany | null>(null);
   const [companyLoading, setCompanyLoading] = useState<boolean>(false);
@@ -180,11 +199,14 @@ export function useHr({
 
   const [connectivityLocked, setConnectivityLocked] = useState<boolean>(false);
   const [reconnecting, setReconnecting] = useState<boolean>(false);
-  const [pendingWrite, setPendingWrite] = useState<PendingWriteRecovery | null>(null);
+  const [pendingWrite, setPendingWriteState] = useState<PendingWriteRecovery | null>(null);
+  const [reconciledRecord, setReconciledRecord] = useState<HrReconciledRecord | null>(null);
   const [sessionEndedWriteNotice, setSessionEndedWriteNotice] = useState<boolean>(false);
 
-  const pendingWriteRef = useRef<PendingWriteRecovery | null>(null);
-  pendingWriteRef.current = pendingWrite;
+  const setPendingWrite = useCallback((next: PendingWriteRecovery | null) => {
+    activeWriteRef.current = next;
+    setPendingWriteState(next);
+  }, []);
 
   const isCurrent = useCallback(
     (gen: number, epoch: number): boolean =>
@@ -216,31 +238,35 @@ export function useHr({
       setOwnProfileError(null);
       setBranchLookup([]);
       setDepartmentLookup([]);
+      // ALWAYS clear volatile reconciled server record so zero sensitive records survive lock/clear.
+      setReconciledRecord(null);
       onCompanyLoaded(null);
 
+      const currentWrite = activeWriteRef.current;
       if (options?.preservePendingWrite) {
-        // Any in-flight write becomes explicitly uncertain when connectivity drops before settlement.
-        setPendingWrite((prev) => {
-          if (!prev) return null;
-          if (prev.generation !== sessionGenRef.current) return null;
-          if (prev.status === 'in_flight') {
-            return { ...prev, status: 'unknown' };
+        if (currentWrite && currentWrite.generation === sessionGenRef.current) {
+          // Retain minimal recovery metadata only; transition in_flight, found, or not_found
+          // back to 'unknown' so a second offline transition requires fresh /me + read.
+          if (currentWrite.status !== 'unknown') {
+            setPendingWrite({ ...currentWrite, status: 'unknown' });
           }
-          return prev;
-        });
+        } else {
+          writeLockDispatchIdRef.current = null;
+          setPendingWrite(null);
+        }
       } else {
         if (
           options?.markSessionEnded &&
-          pendingWriteRef.current &&
-          (pendingWriteRef.current.status === 'in_flight' ||
-            pendingWriteRef.current.status === 'unknown')
+          currentWrite &&
+          (currentWrite.status === 'in_flight' || currentWrite.status === 'unknown')
         ) {
           setSessionEndedWriteNotice(true);
         }
+        writeLockDispatchIdRef.current = null;
         setPendingWrite(null);
       }
     },
-    [onCompanyLoaded, sessionGenRef],
+    [onCompanyLoaded, sessionGenRef, setPendingWrite],
   );
 
   const lockConnectivity = useCallback(() => {
@@ -296,12 +322,16 @@ export function useHr({
   const verifyBeforeWrite = useCallback(
     async (gen: number, epoch: number): Promise<boolean> => {
       if (!sessionActor) return false;
+      const expectedCsrf = api.getActiveProof?.()?.csrfToken ?? null;
       try {
         const meRes = await api.me();
         if (!isCurrent(gen, epoch)) return false;
-        if (!isSameActorTuple(meRes.actor, sessionActor)) {
+        if (
+          !isSameActorTuple(meRes.actor, sessionActor) ||
+          (expectedCsrf && meRes.csrfToken !== expectedCsrf)
+        ) {
           clearHrState({ preservePendingWrite: false, markSessionEnded: true });
-          await onScopeChanged(meRes.actor);
+          await onScopeChanged(meRes);
           return false;
         }
         return true;
@@ -536,14 +566,14 @@ export function useHr({
   );
 
   /**
-   * Shared write executor implementing F02:
-   * - Verifies current principal via /me before dispatch.
-   * - Preserves dispatched ID in scoped memory BEFORE dispatch (never persisted to storage).
-   * - Retains uncertainty on offline-before-settlement, network/body interruption, or late settlement
-   *   after epoch invalidation; clears safely on logout/auth/scope termination or definitive HTTP error.
+   * Global single-flight HR write executor (r2-A1 F02-F03):
+   * - Assigns a unique dispatchId and acquires synchronous single-flight lock before any await.
+   * - Rejects any overlapping write while another write is in-flight or unresolved (never replaces or clears).
+   * - Preserves minimal scoped recovery metadata BEFORE network dispatch.
+   * - Only matching dispatchId may update or clear active tracking; dismissed/late settlements are ignored.
    */
   const executeTrackedWrite = useCallback(
-    async <T extends HrCompany | HrBranch | HrDepartment | HrEmployee>(
+    async <T extends HrReconciledRecord>(
       meta: {
         entityType: PendingWriteEntity;
         action: PendingWriteAction;
@@ -554,12 +584,35 @@ export function useHr({
       onSuccess?: (result: T) => void,
     ): Promise<HrActionResult<T>> => {
       if (!canRunHrRequest() || !sessionActor) return { ok: false, aborted: true };
+
+      // Global single-flight guard: block overlapping or unresolved HR writes synchronously.
+      if (writeLockDispatchIdRef.current !== null || activeWriteRef.current !== null) {
+        return {
+          ok: false,
+          aborted: true,
+          error: new ApiClientError(
+            'يوجد طلب تعديل موارد بشرية قيد التنفيذ أو غير محسوم النتيجة.',
+            { status: 409, code: 'WRITE_IN_PROGRESS' },
+          ),
+        };
+      }
+
+      const dispatchId = `hr-write-${++writeDispatchSeqRef.current}`;
+      writeLockDispatchIdRef.current = dispatchId;
+
       const gen = sessionGenRef.current;
       const epoch = hrEpochRef.current;
+
       const verified = await verifyBeforeWrite(gen, epoch);
-      if (!verified || !isCurrent(gen, epoch)) return { ok: false, aborted: true };
+      if (!verified || !isCurrent(gen, epoch) || writeLockDispatchIdRef.current !== dispatchId) {
+        if (writeLockDispatchIdRef.current === dispatchId && activeWriteRef.current === null) {
+          writeLockDispatchIdRef.current = null;
+        }
+        return { ok: false, aborted: true };
+      }
 
       const tracked: PendingWriteRecovery = {
+        dispatchId,
         entityType: meta.entityType,
         action: meta.action,
         id: meta.id,
@@ -568,37 +621,36 @@ export function useHr({
         generation: gen,
         status: 'in_flight',
       };
-      // Record dispatched ID in scoped session memory BEFORE network dispatch.
+      // Record minimal scoped recovery metadata BEFORE network dispatch.
+      setReconciledRecord(null);
       setPendingWrite(tracked);
       setSessionEndedWriteNotice(false);
+      const isSameDispatch = () => activeWriteRef.current?.dispatchId === dispatchId;
 
       try {
         const result = await dispatch();
-        if (gen !== sessionGenRef.current) {
-          // Session ended or switched while write was in flight; discard late result.
+        // Never allow late/dismissed/foreign dispatch settlement to touch tracking.
+        if (gen !== sessionGenRef.current || !isSameDispatch()) {
           return { ok: false, aborted: true };
         }
         if (epoch !== hrEpochRef.current) {
-          // Connectivity dropped / epoch invalidated before settlement; keep HR locked and
-          // outcome uncertain until explicit /me + authorized read reconciliation.
-          setPendingWrite((prev) =>
-            prev && prev.generation === gen && prev.id === meta.id
-              ? { ...prev, status: 'unknown' }
-              : { ...tracked, status: 'unknown' },
-          );
+          // Connectivity dropped / epoch invalidated before settlement: remain locked & uncertain.
+          setReconciledRecord(null);
+          setPendingWrite({ ...tracked, status: 'unknown' });
           return { ok: false, aborted: true, unknownOutcome: true };
         }
+        writeLockDispatchIdRef.current = null;
         setPendingWrite(null);
+        setReconciledRecord(null);
         onSuccess?.(result);
         return { ok: true, data: result };
       } catch (err) {
         const apiErr = toApiError(err);
-        if (gen !== sessionGenRef.current) {
-          // Authority terminated while write was in flight; never restore pending ID.
+        if (gen !== sessionGenRef.current || !isSameDispatch()) {
+          // Authority terminated or user already explicitly dismissed; never restore or clear newer tracking.
           return { ok: false, aborted: true };
         }
         if (epoch !== hrEpochRef.current) {
-          // Offline / connectivity lock happened before settlement.
           if (isAuthFailureError(apiErr) || isSessionScopeChangedError(apiErr)) {
             clearHrState({ preservePendingWrite: false, markSessionEnded: true });
             if (isSessionScopeChangedError(apiErr)) {
@@ -608,27 +660,27 @@ export function useHr({
             }
             return { ok: false, error: apiErr, aborted: true };
           }
-          setPendingWrite((prev) =>
-            prev && prev.generation === gen && prev.id === meta.id
-              ? { ...prev, status: 'unknown' }
-              : { ...tracked, status: 'unknown' },
-          );
+          setReconciledRecord(null);
+          setPendingWrite({ ...tracked, status: 'unknown' });
           return { ok: false, error: apiErr, unknownOutcome: true };
         }
 
         if (apiErr.isNetworkError) {
+          setReconciledRecord(null);
           setPendingWrite({ ...tracked, status: 'unknown' });
           lockConnectivity();
           return { ok: false, error: apiErr, unknownOutcome: true };
         }
 
-        // Auth/scope errors clear state & mark session ended; definitive 4xx/5xx clears pendingWrite.
         if (isAuthFailureError(apiErr) || isSessionScopeChangedError(apiErr)) {
           handleHrError(apiErr, gen, epoch);
           return { ok: false, error: apiErr, aborted: true };
         }
 
+        // Definitive server 4xx/5xx (e.g. 400, 403, 404, 409 NAME/VERSION/ID conflict): clear this dispatch.
+        writeLockDispatchIdRef.current = null;
         setPendingWrite(null);
+        setReconciledRecord(null);
         const handled = handleHrError(apiErr, gen, epoch);
         if (!handled) return { ok: false, aborted: true };
         return { ok: false, error: handled };
@@ -640,6 +692,7 @@ export function useHr({
       sessionGenRef,
       verifyBeforeWrite,
       isCurrent,
+      setPendingWrite,
       clearHrState,
       onScopeChanged,
       onAuthFailure,
@@ -720,15 +773,17 @@ export function useHr({
     const gen = sessionGenRef.current;
     const startEpoch = hrEpochRef.current;
     const seq = ++reconnectSeqRef.current;
+    const expectedCsrf = api.getActiveProof?.()?.csrfToken ?? null;
     setReconnecting(true);
     try {
       const meRes = await api.me();
-      // Reject stale verification if session changed, another reconnect superseded it,
-      // or an offline transition bumped hrEpochRef while /me was in flight.
       if (!isCurrent(gen, startEpoch) || seq !== reconnectSeqRef.current) return false;
-      if (!isSameActorTuple(meRes.actor, sessionActor)) {
+      if (
+        !isSameActorTuple(meRes.actor, sessionActor) ||
+        (expectedCsrf && meRes.csrfToken !== expectedCsrf)
+      ) {
         clearHrState({ preservePendingWrite: false, markSessionEnded: true });
-        await onScopeChanged(meRes.actor);
+        await onScopeChanged(meRes);
         return false;
       }
       hrEpochRef.current += 1;
@@ -763,33 +818,43 @@ export function useHr({
   ]);
 
   const verifyPendingWriteOutcome = useCallback(async () => {
-    const pending = pendingWriteRef.current;
-    if (!pending || authStatus !== 'authenticated' || !sessionActor) return;
+    const pending = activeWriteRef.current;
+    if (!pending || pending.status !== 'unknown') return;
+    if (authStatus !== 'authenticated' || !sessionActor) return;
     if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
 
     const gen = sessionGenRef.current;
     const startEpoch = hrEpochRef.current;
     const seq = ++reconnectSeqRef.current;
+    const expectedCsrf = api.getActiveProof?.()?.csrfToken ?? null;
+    const isSameDispatch = () => activeWriteRef.current?.dispatchId === pending.dispatchId;
     setReconnecting(true);
     try {
       const meRes = await api.me();
-      if (!isCurrent(gen, startEpoch) || seq !== reconnectSeqRef.current) return;
+      if (
+        !isCurrent(gen, startEpoch) ||
+        seq !== reconnectSeqRef.current ||
+        !isSameDispatch()
+      ) {
+        return;
+      }
       if (
         !isSameActorTuple(meRes.actor, sessionActor) ||
         !isSameActorTuple(meRes.actor, pending.actorTuple) ||
-        pending.generation !== gen
+        pending.generation !== gen ||
+        (expectedCsrf && meRes.csrfToken !== expectedCsrf)
       ) {
         clearHrState({ preservePendingWrite: false, markSessionEnded: true });
-        await onScopeChanged(meRes.actor);
+        await onScopeChanged(meRes);
         return;
       }
 
-      // Unlock HR epoch ONLY after current /me confirms identical principal.
+      // Unlock HR epoch ONLY after current /me confirms identical principal & active session.
       const nextEpoch = ++hrEpochRef.current;
       setConnectivityLocked(false);
 
       try {
-        let record: HrCompany | HrBranch | HrDepartment | HrEmployee;
+        let record: HrReconciledRecord;
         if (pending.entityType === 'company') {
           const comp = await hrClient.getCompany();
           record = comp;
@@ -805,21 +870,27 @@ export function useHr({
           record = await hrClient.getEmployee(pending.id);
         }
 
-        if (!isCurrent(gen, nextEpoch) || seq !== reconnectSeqRef.current) return;
-        setPendingWrite({
-          ...pending,
-          status: 'found',
-          foundRecord: record,
-        });
+        if (
+          !isCurrent(gen, nextEpoch) ||
+          seq !== reconnectSeqRef.current ||
+          !isSameDispatch()
+        ) {
+          return;
+        }
+        setReconciledRecord(record);
+        setPendingWrite({ ...pending, status: 'found' });
       } catch (fetchErr) {
-        if (!isCurrent(gen, nextEpoch) || seq !== reconnectSeqRef.current) return;
+        if (
+          !isCurrent(gen, nextEpoch) ||
+          seq !== reconnectSeqRef.current ||
+          !isSameDispatch()
+        ) {
+          return;
+        }
         const apiErr = toApiError(fetchErr);
         if (apiErr.status === 404) {
-          setPendingWrite({
-            ...pending,
-            status: 'not_found',
-            foundRecord: undefined,
-          });
+          setReconciledRecord(null);
+          setPendingWrite({ ...pending, status: 'not_found' });
         } else {
           handleHrError(apiErr, gen, nextEpoch);
         }
@@ -849,15 +920,23 @@ export function useHr({
     onScopeChanged,
     hrClient,
     onCompanyLoaded,
+    setPendingWrite,
     handleHrError,
     onAuthFailure,
     lockConnectivity,
   ]);
 
   const clearPendingWrite = useCallback(() => {
+    const current = activeWriteRef.current;
+    // Do not allow dismissing an actively in-flight write before it settles or loses connectivity.
+    if (current && current.status === 'in_flight') {
+      return;
+    }
+    writeLockDispatchIdRef.current = null;
     setPendingWrite(null);
+    setReconciledRecord(null);
     setSessionEndedWriteNotice(false);
-  }, []);
+  }, [setPendingWrite]);
 
   return {
     company,
@@ -882,6 +961,8 @@ export function useHr({
     connectivityLocked,
     reconnecting,
     pendingWrite,
+    reconciledRecord,
+    hasUnresolvedWrite: pendingWrite !== null,
     sessionEndedWriteNotice,
     getHrEpoch,
     lockConnectivity,

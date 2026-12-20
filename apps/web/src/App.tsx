@@ -4,13 +4,16 @@ import {
   HttpDawamApi,
   isAuthFailureError,
   isSessionRevokedError,
+  isSessionScopeChangedError,
 } from './api/client';
 import {
   AttendanceEvent,
+  AuthSessionResponse,
   BootstrapActor,
   BootstrapResponse,
   DawamApi,
   PayrollPreview,
+  ProtectedRequestOptions,
   isCompatibleVerification,
   isSameActorTuple,
   normalizeActor,
@@ -171,6 +174,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const api: DawamApi = useMemo(() => injectedApi ?? new HttpDawamApi(''), [injectedApi]);
 
   const sessionGenRef = useRef<number>(0);
+  const activeCsrfRef = useRef<string | null>(null);
   const legacyDataSeqRef = useRef<number>(0);
   const payrollSeqRef = useRef<number>(0);
   const reverifySeqRef = useRef<number>(0);
@@ -220,6 +224,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const clearUiMemoryState = useCallback(() => {
     legacyDataSeqRef.current += 1;
     payrollSeqRef.current += 1;
+    activeCsrfRef.current = null;
     setSessionActor(null);
     setBootstrap(null);
     setEvents([]);
@@ -241,6 +246,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       legacyDataSeqRef.current += 1;
       payrollSeqRef.current += 1;
       reverifySeqRef.current += 1;
+      if ((options.preserveCsrf ?? 'none') !== 'active') {
+        activeCsrfRef.current = null;
+      }
       api.advanceSessionGeneration?.({ preserveCsrf: options.preserveCsrf ?? 'none' });
       return sessionGenRef.current;
     },
@@ -287,20 +295,50 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const hrLockRef = useRef<() => void>(() => {});
   const hrClearRef = useRef<(opts?: { preservePendingWrite?: boolean; markSessionEnded?: boolean }) => void>(() => {});
 
+  const buildBoundRequestOptions = useCallback(
+    (actor: BootstrapActor, csrfOverride?: string | null): ProtectedRequestOptions => {
+      const apiGen = api.getSessionGeneration?.();
+      const csrf = csrfOverride ?? activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken;
+      return {
+        ...(apiGen !== undefined ? { generation: apiGen } : {}),
+        expectedActor: normalizeActor(actor),
+        ...(csrf ? { csrfToken: csrf } : {}),
+      };
+    },
+    [api],
+  );
+
+  const isMatchingActiveSession = useCallback(
+    (meRes: AuthSessionResponse, expectedActor: BootstrapActor, expectedCsrf: string | null): boolean => {
+      if (!isSameActorTuple(meRes.actor, expectedActor)) return false;
+      if (expectedCsrf && meRes.csrfToken !== expectedCsrf) return false;
+      return true;
+    },
+    [],
+  );
+
   const reconcileAuthorityChange = useCallback(
-    async (knownActor?: BootstrapActor, customNotice?: string) => {
-      const switchedGen = bumpSessionGeneration({ preserveCsrf: 'active' });
+    async (knownSession?: AuthSessionResponse, customNotice?: string) => {
+      const switchedGen = bumpSessionGeneration({ preserveCsrf: 'none' });
       hrClearRef.current({ preservePendingWrite: false, markSessionEnded: true });
       clearUiMemoryState();
 
-      let authoritative: BootstrapActor;
-      if (knownActor) {
-        authoritative = normalizeActor(knownActor);
+      let authoritativeSession: AuthSessionResponse;
+      if (knownSession) {
+        authoritativeSession = {
+          actor: normalizeActor(knownSession.actor),
+          csrfToken: knownSession.csrfToken,
+        };
+        api.adoptSession?.(authoritativeSession);
       } else {
         try {
           const freshMe = await api.me();
           if (switchedGen !== sessionGenRef.current) return;
-          authoritative = normalizeActor(freshMe.actor);
+          authoritativeSession = {
+            actor: normalizeActor(freshMe.actor),
+            csrfToken: freshMe.csrfToken,
+          };
+          api.adoptSession?.(authoritativeSession);
         } catch (meErr) {
           if (switchedGen !== sessionGenRef.current) return;
           if (isAuthFailureError(meErr)) {
@@ -313,11 +351,12 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         }
       }
 
-      setSessionActor(authoritative);
+      activeCsrfRef.current = authoritativeSession.csrfToken;
+      setSessionActor(authoritativeSession.actor);
       setAuthStatus('authenticated');
       const verifiedScope: OutboxScope = {
-        companyId: authoritative.companyId,
-        actorId: authoritative.id,
+        companyId: authoritativeSession.actor.companyId,
+        actorId: authoritativeSession.actor.id,
         apiOrigin: resolvedOrigin,
       };
       await refreshOutbox(verifiedScope, switchedGen);
@@ -326,24 +365,30 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         customNotice ?? 'تم اكتشاف تغير نطاق الجلسة؛ تم تحديث العرض وفق الهوية الموثقة الحالية.',
       );
       // Reload protected data for the verified new actor (guarded by switchedGen).
-      void loadProtectedDataRef.current(authoritative, switchedGen);
+      void loadProtectedDataRef.current(
+        authoritativeSession.actor,
+        switchedGen,
+        authoritativeSession.csrfToken,
+      );
     },
     [bumpSessionGeneration, clearUiMemoryState, api, handleAuthFailure, resolvedOrigin, refreshOutbox],
   );
 
   const loadProtectedData = useCallback(
-    async (actorOverride?: BootstrapActor, expectedGen?: number) => {
+    async (actorOverride?: BootstrapActor, expectedGen?: number, csrfOverride?: string | null) => {
       const gen = expectedGen ?? sessionGenRef.current;
       const seq = ++legacyDataSeqRef.current;
       const activeActor = actorOverride ? normalizeActor(actorOverride) : sessionActor;
       if (!activeActor) return;
 
+      const boundCsrf = csrfOverride ?? activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
+      const reqOpts = buildBoundRequestOptions(activeActor, boundCsrf);
       const isCurrentLoad = () => gen === sessionGenRef.current && seq === legacyDataSeqRef.current;
 
       setLoadingData(true);
       setApiError(null);
       try {
-        const boot = await api.bootstrap();
+        const boot = await api.bootstrap(reqOpts);
         if (!isCurrentLoad()) return;
 
         // Verify full actor tuple (id, companyId, role, normalized employeeId) before using bootstrap.
@@ -369,18 +414,20 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         }
 
         const [attRes, payRes] = await Promise.all([
-          api.listAttendance(),
-          targetEmpId ? api.payrollPreview(targetEmpId, payrollMonth) : Promise.resolve(null),
+          api.listAttendance(reqOpts),
+          targetEmpId
+            ? api.payrollPreview(targetEmpId, payrollMonth, reqOpts)
+            : Promise.resolve(null),
         ]);
         if (!isCurrentLoad()) return;
 
-        // Guard publication against cross-tab cookie switch while legacy GETs were in flight
-        // (even when BroadcastChannel is absent or delayed).
+        // Guard publication against cross-tab cookie switch or A-B-A session rotation
+        // while legacy GETs were in flight (even when BroadcastChannel is absent or delayed).
         const postMe = await api.me();
         if (!isCurrentLoad()) return;
 
-        if (!isSameActorTuple(postMe.actor, activeActor)) {
-          await reconcileAuthorityChange(postMe.actor);
+        if (!isMatchingActiveSession(postMe, activeActor, boundCsrf)) {
+          await reconcileAuthorityChange(postMe);
           return;
         }
 
@@ -402,6 +449,10 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         setPayroll(payRes);
       } catch (err) {
         if (!isCurrentLoad()) return;
+        if (isSessionScopeChangedError(err)) {
+          await reconcileAuthorityChange(undefined);
+          return;
+        }
         if (isAuthFailureError(err)) {
           handleAuthFailure();
           return;
@@ -419,7 +470,16 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         }
       }
     },
-    [api, sessionActor, payrollEmployeeId, payrollMonth, handleAuthFailure, reconcileAuthorityChange],
+    [
+      api,
+      sessionActor,
+      payrollEmployeeId,
+      payrollMonth,
+      buildBoundRequestOptions,
+      isMatchingActiveSession,
+      handleAuthFailure,
+      reconcileAuthorityChange,
+    ],
   );
 
   const loadProtectedDataRef = useRef(loadProtectedData);
@@ -434,27 +494,29 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     const targetId = activeActor.role === 'employee' ? ownEmpId : payrollEmployeeId;
     if (!targetId) return;
 
+    const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
     const isCurrentPayroll = () => gen === sessionGenRef.current && seq === payrollSeqRef.current;
 
     setLoadingData(true);
     setApiError(null);
     try {
-      // Pre-check server authority before dispatching standalone legacy payroll preview.
+      // Pre-check server authority (actor tuple + CSRF token for A-B-A detection) before dispatching.
       const preMe = await api.me();
       if (!isCurrentPayroll()) return;
-      if (!isSameActorTuple(preMe.actor, activeActor)) {
-        await reconcileAuthorityChange(preMe.actor);
+      if (!isMatchingActiveSession(preMe, activeActor, startCsrf)) {
+        await reconcileAuthorityChange(preMe);
         return;
       }
 
-      const payRes = await api.payrollPreview(targetId, payrollMonth);
+      const reqOpts = buildBoundRequestOptions(activeActor, preMe.csrfToken);
+      const payRes = await api.payrollPreview(targetId, payrollMonth, reqOpts);
       if (!isCurrentPayroll()) return;
 
-      // Post-check server authority before publishing cookie-authenticated payroll result.
+      // Post-check server authority before publishing payroll result.
       const postMe = await api.me();
       if (!isCurrentPayroll()) return;
-      if (!isSameActorTuple(postMe.actor, activeActor)) {
-        await reconcileAuthorityChange(postMe.actor);
+      if (!isMatchingActiveSession(postMe, activeActor, preMe.csrfToken)) {
+        await reconcileAuthorityChange(postMe);
         return;
       }
       if (activeActor.role === 'employee' && payRes.employeeId !== ownEmpId) {
@@ -465,6 +527,10 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       setPayroll(payRes);
     } catch (err) {
       if (!isCurrentPayroll()) return;
+      if (isSessionScopeChangedError(err)) {
+        await reconcileAuthorityChange(undefined);
+        return;
+      }
       if (isAuthFailureError(err)) {
         handleAuthFailure();
         return;
@@ -478,11 +544,21 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         setLoadingData(false);
       }
     }
-  }, [api, sessionActor, bootstrap, payrollEmployeeId, payrollMonth, handleAuthFailure, reconcileAuthorityChange]);
+  }, [
+    api,
+    sessionActor,
+    bootstrap,
+    payrollEmployeeId,
+    payrollMonth,
+    isMatchingActiveSession,
+    buildBoundRequestOptions,
+    handleAuthFailure,
+    reconcileAuthorityChange,
+  ]);
 
   const handleHrScopeChanged = useCallback(
-    async (freshActor?: BootstrapActor) => {
-      await reconcileAuthorityChange(freshActor, messages.hrScopeChangedNotice);
+    async (freshSession?: AuthSessionResponse) => {
+      await reconcileAuthorityChange(freshSession, messages.hrScopeChangedNotice);
     },
     [reconcileAuthorityChange, messages.hrScopeChangedNotice],
   );
@@ -562,15 +638,16 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         (typeof navigator !== 'undefined' ? navigator.onLine : isOnline);
       if (!onlineNow) return;
 
+      const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
       setSyncingOutbox(true);
       try {
         const meRes = await api.me();
         if (gen !== sessionGenRef.current) return;
 
-        // Compare full actor tuple (id, companyId, role, employeeId) before flushing.
-        if (!isSameActorTuple(meRes.actor, actorToVerify)) {
+        // Compare full actor tuple + CSRF token (catches actor change AND A-B-A rotation) before flushing.
+        if (!isMatchingActiveSession(meRes, actorToVerify, startCsrf)) {
           await reconcileAuthorityChange(
-            meRes.actor,
+            meRes,
             'تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.',
           );
           return;
@@ -581,15 +658,22 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           actorId: meRes.actor.id,
           apiOrigin: resolvedOrigin,
         };
+        const reqOpts = buildBoundRequestOptions(meRes.actor, meRes.csrfToken);
 
         const summary = await outbox.flushPending(api, verifiedScope, {
           includeFailed: true,
           shouldContinue: () => gen === sessionGenRef.current,
+          requestOptions: reqOpts,
         });
         if (gen !== sessionGenRef.current || summary.cancelled) return;
 
         await refreshOutbox(verifiedScope, gen);
         if (gen !== sessionGenRef.current) return;
+
+        if (summary.haltedScopeChanged) {
+          await reconcileAuthorityChange(undefined);
+          return;
+        }
 
         if (summary.haltedAuth) {
           handleAuthFailure('توقفت المزامنة لأن الجلسة تتطلب إعادة تسجيل الدخول.');
@@ -602,7 +686,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           );
         }
         if (summary.synced > 0) {
-          await loadProtectedData(meRes.actor, gen);
+          await loadProtectedData(meRes.actor, gen, meRes.csrfToken);
         }
       } catch (err) {
         if (gen !== sessionGenRef.current) return;
@@ -625,6 +709,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       api,
       hr,
       resolvedOrigin,
+      isMatchingActiveSession,
+      buildBoundRequestOptions,
       reconcileAuthorityChange,
       refreshOutbox,
       loadProtectedData,
@@ -649,12 +735,13 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         return;
       }
 
+      const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
       const startEpoch = hr.getHrEpoch();
       try {
         const meRes = await api.me();
         if (gen !== sessionGenRef.current || seq !== reverifySeqRef.current) return;
-        if (!isSameActorTuple(meRes.actor, sessionActor)) {
-          await reconcileAuthorityChange(meRes.actor);
+        if (!isMatchingActiveSession(meRes, sessionActor, startCsrf)) {
+          await reconcileAuthorityChange(meRes);
           return;
         }
         // If an offline/connectivity transition occurred while /me was in flight,
@@ -672,7 +759,16 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         hr.lockConnectivity();
       }
     },
-    [authStatus, sessionActor, isOnline, api, hr, reconcileAuthorityChange, handleAuthFailure],
+    [
+      authStatus,
+      sessionActor,
+      isOnline,
+      api,
+      hr,
+      isMatchingActiveSession,
+      reconcileAuthorityChange,
+      handleAuthFailure,
+    ],
   );
 
   const checkInitialSession = useCallback(async () => {
@@ -711,6 +807,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       const meRes = await api.me();
       if (gen !== sessionGenRef.current) return;
       const normalized = normalizeActor(meRes.actor);
+      activeCsrfRef.current = meRes.csrfToken;
       setSessionActor(normalized);
       setAuthStatus('authenticated');
       const scope: OutboxScope = {
@@ -720,7 +817,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       };
       await refreshOutbox(scope, gen);
       if (gen !== sessionGenRef.current) return;
-      await loadProtectedData(normalized, gen);
+      await loadProtectedData(normalized, gen, meRes.csrfToken);
     } catch (err) {
       if (gen !== sessionGenRef.current) return;
       clearSensitiveMemoryState();
@@ -830,6 +927,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       if (gen !== sessionGenRef.current) return;
 
       const normalized = normalizeActor(res.actor);
+      activeCsrfRef.current = res.csrfToken;
       setSessionActor(normalized);
       setAuthStatus('authenticated');
       notifyOtherTabs();
@@ -842,7 +940,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       await refreshOutbox(scope, gen);
       if (gen !== sessionGenRef.current) return;
 
-      await loadProtectedData(normalized, gen);
+      await loadProtectedData(normalized, gen, res.csrfToken);
       if (gen !== sessionGenRef.current) return;
 
       const pending = await outbox.list(scope);
@@ -1029,26 +1127,33 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       return;
     }
 
+    const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
     setSyncingOutbox(true);
     try {
-      // Verify complete actor tuple before dispatching online queued event.
+      // Verify complete actor tuple + active session token before dispatching online queued event.
       const preMe = await api.me();
       if (gen !== sessionGenRef.current) return;
-      if (!isSameActorTuple(preMe.actor, sessionActor)) {
+      if (!isMatchingActiveSession(preMe, sessionActor, startCsrf)) {
         await reconcileAuthorityChange(
-          preMe.actor,
+          preMe,
           'تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.',
         );
         return;
       }
 
-      const { record: sent, authFailure, cancelled } = await outbox.sendItem(
+      const reqOpts = buildBoundRequestOptions(sessionActor, preMe.csrfToken);
+      const { record: sent, authFailure, scopeChanged, cancelled } = await outbox.sendItem(
         record.clientEventId,
         api,
         currentScope,
-        { shouldContinue: () => gen === sessionGenRef.current },
+        { shouldContinue: () => gen === sessionGenRef.current, requestOptions: reqOpts },
       );
       if (cancelled || gen !== sessionGenRef.current) return;
+
+      if (scopeChanged) {
+        await reconcileAuthorityChange(undefined);
+        return;
+      }
 
       if (authFailure) {
         handleAuthFailure('انتهت الجلسة أو رمز CSRF أثناء الإرسال. يرجى إعادة تسجيل الدخول.');
@@ -1065,7 +1170,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
             : 'تم تسجيل الحدث بنجاح على الخادم (ACCEPTED).',
         );
         if (sessionActor.role !== 'kiosk') {
-          await loadProtectedData(sessionActor, gen);
+          await loadProtectedData(sessionActor, gen, preMe.csrfToken);
         }
       } else if (sent?.status === 'conflict') {
         setStatusNotice('تعارض (409): معرف الحدث مستخدم بحمولة مختلفة.');
@@ -1103,27 +1208,34 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       return;
     }
 
+    const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
     setSyncingOutbox(true);
     setStatusNotice(null);
     try {
       const meRes = await api.me();
       if (gen !== sessionGenRef.current) return;
 
-      if (!isSameActorTuple(meRes.actor, sessionActor)) {
+      if (!isMatchingActiveSession(meRes, sessionActor, startCsrf)) {
         await reconcileAuthorityChange(
-          meRes.actor,
+          meRes,
           'تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.',
         );
         return;
       }
 
-      const { record: sent, authFailure, cancelled } = await outbox.sendItem(
+      const reqOpts = buildBoundRequestOptions(sessionActor, meRes.csrfToken);
+      const { record: sent, authFailure, scopeChanged, cancelled } = await outbox.sendItem(
         clientEventId,
         api,
         currentScope,
-        { shouldContinue: () => gen === sessionGenRef.current },
+        { shouldContinue: () => gen === sessionGenRef.current, requestOptions: reqOpts },
       );
       if (cancelled || gen !== sessionGenRef.current) return;
+
+      if (scopeChanged) {
+        await reconcileAuthorityChange(undefined);
+        return;
+      }
 
       if (authFailure) {
         handleAuthFailure('تتطلب إعادة المحاولة تسجيل الدخول مجدداً.');
@@ -1134,7 +1246,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
 
       if (sent?.status === 'synced') {
         setStatusNotice('نجحت إعادة المحاولة وتمت مزامنة الحدث.');
-        await loadProtectedData(sessionActor, gen);
+        await loadProtectedData(sessionActor, gen, meRes.csrfToken);
       } else if (sent?.lastError) {
         setStatusNotice(`تعذرت إعادة المحاولة: ${sent.lastError}`);
       }

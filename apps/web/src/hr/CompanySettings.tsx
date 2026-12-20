@@ -46,6 +46,7 @@ export interface CompanySettingsProps {
 export function CompanySettings({ messages, role, hr, isOnline }: CompanySettingsProps) {
   const canEdit = role === 'admin';
   const locked = !isOnline || hr.connectivityLocked;
+  const writeBlocked = locked || hr.hasUnresolvedWrite;
 
   const [displayName, setDisplayName] = useState('');
   const [preferredLocale, setPreferredLocale] = useState<HrLocale>('ar');
@@ -74,7 +75,7 @@ export function CompanySettings({ messages, role, hr, isOnline }: CompanySetting
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!canEdit || locked || busy || !hr.company) return;
+    if (!canEdit || writeBlocked || busy || !hr.company) return;
 
     setFieldError(null);
     setServerError(null);
@@ -252,7 +253,7 @@ export function CompanySettings({ messages, role, hr, isOnline }: CompanySetting
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={busy || locked}
+              disabled={busy || writeBlocked}
             >
               {busy ? messages.hrSavingBtn : messages.hrSaveBtn}
             </button>

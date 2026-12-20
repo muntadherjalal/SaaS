@@ -741,4 +741,176 @@ describe('V4-002b Core HR Client, Validation, and Screens', () => {
     expect(await screen.findByText(/الجلسة الموثقة: accountant/)).toBeInTheDocument();
     expect(screen.queryByText(new RegExp(droppedId))).not.toBeInTheDocument();
   });
+
+  it('F02-F03 (r2-A1): clears reconciled foundRecord on second offline transition, preserves minimal metadata across routes, blocks overlapping writes, and ignores late response after dismissal', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+    const m = getMessages('ar');
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f02-f03-r2a1')} />);
+    const nav = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+    await user.click(within(nav).getByRole('button', { name: m.navOrganization }));
+    expect(await screen.findByText('الفرع التجريبي الأول')).toBeInTheDocument();
+
+    // 1. Start a branch create that stays in-flight when browser goes offline
+    let dispatchedId = '';
+    let resolveLateCreate!: (v: unknown) => void;
+    const originalRequestHr = api.requestHr.bind(api);
+    const spy = vi.spyOn(api, 'requestHr').mockImplementation((path, init, opts) => {
+      if (path === '/api/v1/hr/branches' && init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body)) as { id: string; name: string };
+        dispatchedId = parsed.id;
+        api.seedServerOrgRecordForTest('branch', {
+          id: parsed.id,
+          name: parsed.name,
+          version: 1,
+        });
+        return new Promise((resolve) => {
+          resolveLateCreate = resolve;
+        }) as ReturnType<typeof originalRequestHr>;
+      }
+      return originalRequestHr(path, init, opts);
+    });
+
+    await user.type(screen.getByLabelText(m.orgBranchNameLabel), 'فرع السليمانية الحساس');
+    await user.click(screen.getByRole('button', { name: m.orgCreateBranchBtn }));
+    await waitFor(() => {
+      expect(dispatchedId).toBeTruthy();
+      expect(resolveLateCreate).toBeDefined();
+    });
+
+    // Offline before settlement -> uncertain metadata retained, sensitive branch name NOT rendered
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    expect(await screen.findByText(m.hrUnknownOutcomeTitle)).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(dispatchedId))).toBeInTheDocument();
+
+    // Reconnect and reconcile -> server record shown
+    spy.mockRestore();
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    await user.click(screen.getByRole('button', { name: m.hrVerifyOutcomeBtn }));
+    expect(await screen.findByText(m.hrOutcomeFoundTitle)).toBeInTheDocument();
+    expect(screen.getAllByText('فرع السليمانية الحساس').length).toBeGreaterThanOrEqual(1);
+
+    // 2. Navigate to Company Settings while write is still unresolved (not dismissed!) ->
+    //    banner persists across route navigation AND new writes on Company Settings are blocked!
+    await user.click(within(nav).getByRole('button', { name: m.navCompany }));
+    expect(await screen.findByRole('heading', { name: m.companyTitle })).toBeInTheDocument();
+    expect(screen.getByText(m.hrOutcomeFoundTitle)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: m.hrSaveBtn })).toBeDisabled();
+
+    // 3. SECOND offline transition AFTER reconciliation ->
+    //    reconciledRecord MUST be cleared immediately and NEVER rendered while locked!
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('فرع السليمانية الحساس')).not.toBeInTheDocument();
+      expect(screen.queryByText(m.hrOutcomeFoundTitle)).not.toBeInTheDocument();
+    });
+    // Minimal scoped recovery ID metadata is still retained for fresh /me + read after reconnect
+    expect(screen.getByText(new RegExp(dispatchedId))).toBeInTheDocument();
+
+    // 4. Explicit dismissal clears unresolved tracking; late settlement of old dispatchId is ignored
+    await user.click(screen.getByRole('button', { name: m.hrStartFreshCreateBtn }));
+    expect(screen.queryByText(new RegExp(dispatchedId))).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveLateCreate({ id: dispatchedId, name: 'فرع السليمانية الحساس', version: 1 });
+    });
+    // Late response must NEVER restore dismissed tracking or render sensitive data
+    expect(screen.queryByText('فرع السليمانية الحساس')).not.toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(dispatchedId))).not.toBeInTheDocument();
+  });
+
+  it('F02-F03 (r2-A1): shows explicit mutable-record non-proof warning on uncertain update reconciliation', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+    const m = getMessages('ar');
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f02-mutable-update-warning')} />);
+    const nav = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+    await user.click(within(nav).getByRole('button', { name: m.navCompany }));
+    const nameInput = await screen.findByLabelText(m.companyDisplayNameLabel);
+
+    const originalRequestHr = api.requestHr.bind(api);
+    const spy = vi.spyOn(api, 'requestHr').mockImplementation(async (path, init, opts) => {
+      if (path === '/api/v1/hr/company/update' && init?.method === 'POST') {
+        throw new ApiClientError('Connection dropped mid-update', {
+          status: 0,
+          code: 'NETWORK_ERROR',
+          isNetworkError: true,
+        });
+      }
+      return originalRequestHr(path, init, opts);
+    });
+
+    await user.clear(nameInput);
+    await user.type(nameInput, 'اسم غير مؤكد');
+    await user.click(screen.getByRole('button', { name: m.hrSaveBtn }));
+    expect(await screen.findByText(m.hrUnknownOutcomeTitle)).toBeInTheDocument();
+
+    spy.mockRestore();
+    await user.click(screen.getByRole('button', { name: m.hrVerifyOutcomeBtn }));
+    expect(await screen.findByText(m.hrOutcomeFoundTitle)).toBeInTheDocument();
+    // Explicit disclaimer that finding a mutable record does not prove the original update committed
+    expect(
+      screen.getByText((content) => content.includes(m.hrUpdateOutcomeFoundBody)),
+    ).toBeInTheDocument();
+  });
+
+  it('F02-F03 (r2-A1): blocks overlapping HR writes synchronously with global single-flight lock and unique dispatchId', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+    const m = getMessages('ar');
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f02-overlapping-writes')} />);
+    const nav = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+    await user.click(within(nav).getByRole('button', { name: m.navOrganization }));
+    expect(await screen.findByText('الفرع التجريبي الأول')).toBeInTheDocument();
+
+    let resolveFirstCreate!: (v: unknown) => void;
+    let postCallCount = 0;
+    const originalRequestHr = api.requestHr.bind(api);
+    vi.spyOn(api, 'requestHr').mockImplementation((path, init, opts) => {
+      if (path === '/api/v1/hr/branches' && init?.method === 'POST') {
+        postCallCount += 1;
+        return new Promise((resolve) => {
+          resolveFirstCreate = resolve;
+        }) as ReturnType<typeof originalRequestHr>;
+      }
+      return originalRequestHr(path, init, opts);
+    });
+
+    await user.type(screen.getByLabelText(m.orgBranchNameLabel), 'فرع متزامن ١');
+    await user.click(screen.getByRole('button', { name: m.orgCreateBranchBtn }));
+    await waitFor(() => {
+      expect(resolveFirstCreate).toBeDefined();
+    });
+
+    // Navigate to Company Settings while branch create is STILL in-flight ->
+    // global single-flight lock must disable Company Settings Save button!
+    await user.click(within(nav).getByRole('button', { name: m.navCompany }));
+    await screen.findByRole('heading', { name: m.companyTitle });
+    expect(screen.getByRole('button', { name: m.hrSaveBtn })).toBeDisabled();
+    expect(postCallCount).toBe(1);
+
+    // Resolve first create -> single-flight lock releases and Company Settings Save re-enables!
+    await act(async () => {
+      resolveFirstCreate({
+        id: '11111111-1111-4111-8111-111111111111',
+        name: 'فرع متزامن ١',
+        version: 1,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: m.hrSaveBtn })).not.toBeDisabled();
+    });
+  });
 });

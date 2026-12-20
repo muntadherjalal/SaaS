@@ -10,7 +10,10 @@ import {
   HealthResponse,
   LoginRequest,
   PayrollPreview,
+  ProtectedRequestOptions,
+  SessionProofSnapshot,
   buildHrContextHeader,
+  isSameActorTuple,
   normalizeActor,
 } from './types';
 
@@ -57,9 +60,9 @@ export class HttpDawamApi implements DawamApi {
   readonly kind = 'api' as const;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
-  private csrfToken: string | null = null;
+  /** Atomic proof tuple bound to one sessionGeneration and one verified actor. */
+  private activeProof: SessionProofSnapshot | null = null;
   private logoutCsrfToken: string | null = null;
-  private verifiedActor: BootstrapActor | null = null;
   private sessionGeneration = 0;
 
   constructor(baseUrl: string = '', fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args)) {
@@ -68,7 +71,7 @@ export class HttpDawamApi implements DawamApi {
   }
 
   getCsrfToken(): string | null {
-    return this.csrfToken;
+    return this.activeProof?.csrfToken ?? null;
   }
 
   getLogoutCsrfToken(): string | null {
@@ -76,7 +79,16 @@ export class HttpDawamApi implements DawamApi {
   }
 
   getVerifiedActor(): BootstrapActor | null {
-    return this.verifiedActor ? { ...this.verifiedActor } : null;
+    return this.activeProof ? { ...this.activeProof.actor } : null;
+  }
+
+  getActiveProof(): SessionProofSnapshot | null {
+    if (!this.activeProof) return null;
+    return {
+      generation: this.activeProof.generation,
+      actor: { ...this.activeProof.actor },
+      csrfToken: this.activeProof.csrfToken,
+    };
   }
 
   getSessionGeneration(): number {
@@ -89,17 +101,39 @@ export class HttpDawamApi implements DawamApi {
     const mode = options.preserveCsrf ?? 'none';
     this.sessionGeneration += 1;
     if (mode === 'logout') {
-      this.logoutCsrfToken = this.csrfToken;
-      this.csrfToken = null;
-      this.verifiedActor = null;
+      this.logoutCsrfToken = this.activeProof?.csrfToken ?? null;
+      this.activeProof = null;
     } else if (mode === 'active') {
       this.logoutCsrfToken = null;
+      if (this.activeProof) {
+        this.activeProof = {
+          generation: this.sessionGeneration,
+          actor: { ...this.activeProof.actor },
+          csrfToken: this.activeProof.csrfToken,
+        };
+      }
     } else {
-      this.csrfToken = null;
+      this.activeProof = null;
       this.logoutCsrfToken = null;
-      this.verifiedActor = null;
     }
     return this.sessionGeneration;
+  }
+
+  /**
+   * Explicitly adopts a verified /me or /login session into the current (or specified) generation.
+   * Used when transitioning to a newly verified actor/session after advancing generation.
+   */
+  adoptSession(session: AuthSessionResponse, expectedGeneration?: number): boolean {
+    const targetGen = expectedGeneration ?? this.sessionGeneration;
+    if (targetGen !== this.sessionGeneration) return false;
+    const normalizedActor = normalizeActor(session.actor);
+    this.activeProof = {
+      generation: this.sessionGeneration,
+      actor: normalizedActor,
+      csrfToken: session.csrfToken,
+    };
+    this.logoutCsrfToken = null;
+    return true;
   }
 
   clearSession(): void {
@@ -110,37 +144,66 @@ export class HttpDawamApi implements DawamApi {
     return `${this.baseUrl}${path}`;
   }
 
+  /**
+   * Resolves and validates an atomic proof snapshot before dispatching any protected V4 endpoint
+   * (both HR and legacy protected routes). Never falls back to cookie-only requests and never
+   * borrows a different actor's or different generation's proof.
+   */
+  private resolveBoundProof(options?: ProtectedRequestOptions): SessionProofSnapshot {
+    const requestGen = options?.generation ?? this.sessionGeneration;
+    const current = this.activeProof;
+    if (!current || requestGen !== this.sessionGeneration || current.generation !== this.sessionGeneration) {
+      throw new ApiClientError('المصادقة وربط الجلسة مطلوبان قبل تنفيذ الطلب المحمي', {
+        status: 401,
+        code: 'AUTH_REQUIRED',
+      });
+    }
+    if (options?.expectedActor && !isSameActorTuple(current.actor, options.expectedActor)) {
+      throw new ApiClientError('تغير نطاق الجلسة مقارنة بالهوية المتوقعة للطلب', {
+        status: 409,
+        code: 'SESSION_SCOPE_CHANGED',
+      });
+    }
+    if (options?.csrfToken && current.csrfToken !== options.csrfToken) {
+      throw new ApiClientError('رمز التحقق للجلسة لم يعد مطابقاً للجلسة النشطة', {
+        status: 403,
+        code: 'CSRF_INVALID',
+      });
+    }
+    return {
+      generation: current.generation,
+      actor: { ...current.actor },
+      csrfToken: current.csrfToken,
+    };
+  }
+
   private async request<T>(
     path: string,
     init: RequestInit = {},
     options: {
-      csrfMode?: 'none' | 'active' | 'logout';
-      requireHrProof?: boolean;
+      csrfMode?: 'none' | 'logout';
+      requireSessionProof?: boolean;
+      protectedOptions?: ProtectedRequestOptions;
       generation?: number;
     } = {},
   ): Promise<T> {
-    const requestGen = options.generation ?? this.sessionGeneration;
+    const requestGen = options.protectedOptions?.generation ?? options.generation ?? this.sessionGeneration;
     const headers = new Headers(init.headers);
     headers.set('Accept', 'application/json');
     if (init.body !== undefined) {
       headers.set('Content-Type', 'application/json');
     }
 
-    if (options.requireHrProof) {
-      const snapshotCsrf = requestGen === this.sessionGeneration ? this.csrfToken : null;
-      const snapshotActor = requestGen === this.sessionGeneration ? this.verifiedActor : null;
-      if (!snapshotCsrf || !snapshotActor) {
-        throw new ApiClientError('المصادقة مطلوبة قبل الوصول إلى بيانات الموارد البشرية', {
-          status: 401,
-          code: 'AUTH_REQUIRED',
-        });
-      }
-      headers.set('X-Dawam-CSRF', snapshotCsrf);
-      headers.set('X-Dawam-HR-Context', buildHrContextHeader(snapshotActor));
-    } else if (options.csrfMode === 'active' && this.csrfToken && requestGen === this.sessionGeneration) {
-      headers.set('X-Dawam-CSRF', this.csrfToken);
+    let boundProof: SessionProofSnapshot | null = null;
+    if (options.requireSessionProof) {
+      boundProof = this.resolveBoundProof({
+        ...options.protectedOptions,
+        generation: requestGen,
+      });
+      headers.set('X-Dawam-CSRF', boundProof.csrfToken);
+      headers.set('X-Dawam-HR-Context', buildHrContextHeader(boundProof.actor));
     } else if (options.csrfMode === 'logout' && requestGen === this.sessionGeneration) {
-      const tokenForLogout = this.logoutCsrfToken ?? this.csrfToken;
+      const tokenForLogout = this.logoutCsrfToken ?? this.activeProof?.csrfToken ?? null;
       if (tokenForLogout) {
         headers.set('X-Dawam-CSRF', tokenForLogout);
       }
@@ -152,7 +215,7 @@ export class HttpDawamApi implements DawamApi {
         ...init,
         headers,
         credentials: 'same-origin',
-        ...(options.requireHrProof ? { cache: 'no-store' as RequestCache } : {}),
+        ...(options.requireSessionProof ? { cache: 'no-store' as RequestCache } : {}),
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Network request failed';
@@ -200,12 +263,17 @@ export class HttpDawamApi implements DawamApi {
         status: response.status,
         code,
       });
-      if ((isAuthFailureError(error) || isSessionScopeChangedError(error)) && requestGen === this.sessionGeneration) {
+      if (
+        (isAuthFailureError(error) || isSessionScopeChangedError(error)) &&
+        requestGen === this.sessionGeneration
+      ) {
         if (options.csrfMode === 'logout') {
           this.logoutCsrfToken = null;
         }
-        this.csrfToken = null;
-        this.verifiedActor = null;
+        // Only invalidate activeProof if it still holds the same failed proof token (or unauthenticated).
+        if (!boundProof || this.activeProof?.csrfToken === boundProof.csrfToken) {
+          this.activeProof = null;
+        }
       }
       throw error;
     }
@@ -214,12 +282,18 @@ export class HttpDawamApi implements DawamApi {
   }
 
   /**
-   * Shared HR request entry point bound to the active session-generation snapshot.
+   * Shared HR request entry point bound atomically to the active session-generation proof.
    * Sends both session-bound X-Dawam-CSRF and canonical X-Dawam-HR-Context on GET and POST.
    */
-  requestHr<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const gen = this.sessionGeneration;
-    return this.request<T>(path, init, { requireHrProof: true, generation: gen });
+  requestHr<T>(
+    path: string,
+    init: RequestInit = {},
+    options?: ProtectedRequestOptions,
+  ): Promise<T> {
+    return this.request<T>(path, init, {
+      requireSessionProof: true,
+      protectedOptions: options,
+    });
   }
 
   health(): Promise<HealthResponse> {
@@ -238,13 +312,25 @@ export class HttpDawamApi implements DawamApi {
     );
     const normalizedActor = normalizeActor(res.actor);
     if (gen === this.sessionGeneration) {
-      this.csrfToken = res.csrfToken;
+      this.activeProof = {
+        generation: gen,
+        actor: normalizedActor,
+        csrfToken: res.csrfToken,
+      };
       this.logoutCsrfToken = null;
-      this.verifiedActor = normalizedActor;
     }
     return { ...res, actor: normalizedActor };
   }
 
+  /**
+   * Verifies server session via /api/v1/auth/me.
+   * Atomic proof guard:
+   * - If no activeProof exists for this generation, binds the returned actor+CSRF atomically.
+   * - If activeProof exists for a DIFFERENT actor tuple, clears activeProof (never installs
+   *   another actor's proof into the current generation — caller must advance generation and adopt).
+   * - If activeProof exists for the SAME actor tuple with a DIFFERENT CSRF token (A-B-A rotation),
+   *   clears activeProof so stale in-flight flows cannot borrow the rotated session's proof.
+   */
   async me(): Promise<AuthSessionResponse> {
     const gen = this.sessionGeneration;
     const res = await this.request<AuthSessionResponse>(
@@ -254,9 +340,21 @@ export class HttpDawamApi implements DawamApi {
     );
     const normalizedActor = normalizeActor(res.actor);
     if (gen === this.sessionGeneration) {
-      this.csrfToken = res.csrfToken;
-      this.logoutCsrfToken = null;
-      this.verifiedActor = normalizedActor;
+      if (this.activeProof === null) {
+        this.activeProof = {
+          generation: gen,
+          actor: normalizedActor,
+          csrfToken: res.csrfToken,
+        };
+        this.logoutCsrfToken = null;
+      } else if (
+        !isSameActorTuple(this.activeProof.actor, normalizedActor) ||
+        this.activeProof.csrfToken !== res.csrfToken
+      ) {
+        // Different actor OR A-B-A session rotation on server: invalidate current proof
+        // instead of mutating it in-place for concurrent callers in the same generation.
+        this.activeProof = null;
+      }
     }
     return { ...res, actor: normalizedActor };
   }
@@ -269,35 +367,51 @@ export class HttpDawamApi implements DawamApi {
       { csrfMode: 'logout', generation: gen },
     );
     if (gen === this.sessionGeneration) {
-      this.csrfToken = null;
+      this.activeProof = null;
       this.logoutCsrfToken = null;
-      this.verifiedActor = null;
     }
   }
 
-  bootstrap(): Promise<BootstrapResponse> {
-    return this.request<BootstrapResponse>('/api/v1/demo/bootstrap', { method: 'GET' });
+  bootstrap(options?: ProtectedRequestOptions): Promise<BootstrapResponse> {
+    return this.request<BootstrapResponse>(
+      '/api/v1/demo/bootstrap',
+      { method: 'GET' },
+      { requireSessionProof: true, protectedOptions: options },
+    );
   }
 
-  postAttendanceEvent(input: AttendanceEventInput): Promise<AttendanceEvent> {
+  postAttendanceEvent(
+    input: AttendanceEventInput,
+    options?: ProtectedRequestOptions,
+  ): Promise<AttendanceEvent> {
     return this.request<AttendanceEvent>(
       '/api/v1/attendance/events',
       {
         method: 'POST',
         body: JSON.stringify(input),
       },
-      { csrfMode: 'active' },
+      { requireSessionProof: true, protectedOptions: options },
     );
   }
 
-  listAttendance(): Promise<AttendanceListResponse> {
-    return this.request<AttendanceListResponse>('/api/v1/attendance', { method: 'GET' });
+  listAttendance(options?: ProtectedRequestOptions): Promise<AttendanceListResponse> {
+    return this.request<AttendanceListResponse>(
+      '/api/v1/attendance',
+      { method: 'GET' },
+      { requireSessionProof: true, protectedOptions: options },
+    );
   }
 
-  payrollPreview(employeeId: string, month: string): Promise<PayrollPreview> {
+  payrollPreview(
+    employeeId: string,
+    month: string,
+    options?: ProtectedRequestOptions,
+  ): Promise<PayrollPreview> {
     const params = new URLSearchParams({ employeeId, month });
-    return this.request<PayrollPreview>(`/api/v1/payroll/preview?${params.toString()}`, {
-      method: 'GET',
-    });
+    return this.request<PayrollPreview>(
+      `/api/v1/payroll/preview?${params.toString()}`,
+      { method: 'GET' },
+      { requireSessionProof: true, protectedOptions: options },
+    );
   }
 }

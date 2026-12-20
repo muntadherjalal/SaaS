@@ -12,9 +12,13 @@ import {
   HealthResponse,
   LoginRequest,
   PayrollPreview,
+  ProtectedRequestOptions,
+  SessionProofSnapshot,
   buildHrContextHeader,
   isCompatibleVerification,
   isDemoActor,
+  isSameActorTuple,
+  normalizeActor,
 } from './types';
 import {
   HrBranch,
@@ -209,6 +213,24 @@ export class FixtureDawamApi implements DawamApi {
     return this.currentActor ? { ...this.currentActor } : null;
   }
 
+  getActiveProof(): SessionProofSnapshot | null {
+    if (!this.currentActor || !this.currentCsrf) return null;
+    return {
+      generation: this.sessionGeneration,
+      actor: normalizeActor(this.currentActor),
+      csrfToken: this.currentCsrf,
+    };
+  }
+
+  adoptSession(session: AuthSessionResponse, expectedGeneration?: number): boolean {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.sessionGeneration) {
+      return false;
+    }
+    this.currentActor = normalizeActor(session.actor);
+    this.currentCsrf = session.csrfToken;
+    return true;
+  }
+
   /** Test helper to simulate concurrent server-side edits (e.g. for 409 VERSION_CONFLICT tests). */
   bumpServerVersionForTest(entity: 'company' | 'branch' | 'department' | 'employee', id?: string): void {
     const store = this.hrStore['company-1'];
@@ -253,11 +275,23 @@ export class FixtureDawamApi implements DawamApi {
     this.currentCsrf = csrfToken ?? `fixture-csrf-switched-${actor.id}-${++this.seq}`;
   }
 
-  private requireActor(): BootstrapActor {
+  private requireActor(options?: ProtectedRequestOptions): BootstrapActor {
     if (!this.currentActor || !this.currentCsrf) {
       throw new ApiClientError('المصادقة مطلوبة', {
         status: 401,
         code: 'AUTH_REQUIRED',
+      });
+    }
+    if (options?.csrfToken && options.csrfToken !== this.currentCsrf) {
+      throw new ApiClientError('رمز CSRF غير مطابق للجلسة الحالية', {
+        status: 403,
+        code: 'CSRF_INVALID',
+      });
+    }
+    if (options?.expectedActor && !isSameActorTuple(options.expectedActor, this.currentActor)) {
+      throw new ApiClientError('تغير نطاق الجلسة', {
+        status: 409,
+        code: 'SESSION_SCOPE_CHANGED',
       });
     }
     return this.currentActor;
@@ -296,8 +330,8 @@ export class FixtureDawamApi implements DawamApi {
     this.clearSession();
   }
 
-  async bootstrap(): Promise<BootstrapResponse> {
-    const profile = this.requireActor();
+  async bootstrap(options?: ProtectedRequestOptions): Promise<BootstrapResponse> {
+    const profile = this.requireActor(options);
     const employees =
       profile.role === 'employee'
         ? SYNTHETIC_EMPLOYEES.filter((e) => e.id === profile.employeeId)
@@ -309,8 +343,11 @@ export class FixtureDawamApi implements DawamApi {
     };
   }
 
-  async postAttendanceEvent(input: AttendanceEventInput): Promise<AttendanceEvent> {
-    const profile = this.requireActor();
+  async postAttendanceEvent(
+    input: AttendanceEventInput,
+    options?: ProtectedRequestOptions,
+  ): Promise<AttendanceEvent> {
+    const profile = this.requireActor(options);
     if (profile.role === 'employee' && profile.employeeId !== input.employeeId) {
       throw new ApiClientError('لا يمكن للموظف تسجيل حركة لموظف آخر (وضع المحاكاة المحلي)', {
         status: 403,
@@ -373,8 +410,8 @@ export class FixtureDawamApi implements DawamApi {
     return { ...created };
   }
 
-  async listAttendance(): Promise<AttendanceListResponse> {
-    const profile = this.requireActor();
+  async listAttendance(options?: ProtectedRequestOptions): Promise<AttendanceListResponse> {
+    const profile = this.requireActor(options);
     const filtered =
       profile.role === 'employee'
         ? this.events.filter((e) => e.employeeId === profile.employeeId)
@@ -386,8 +423,12 @@ export class FixtureDawamApi implements DawamApi {
     };
   }
 
-  async payrollPreview(employeeId: string, month: string): Promise<PayrollPreview> {
-    const profile = this.requireActor();
+  async payrollPreview(
+    employeeId: string,
+    month: string,
+    options?: ProtectedRequestOptions,
+  ): Promise<PayrollPreview> {
+    const profile = this.requireActor(options);
     if (profile.role === 'kiosk') {
       throw new ApiClientError('حساب الكشك غير مخول لعرض معاينة الرواتب', {
         status: 403,
@@ -447,8 +488,12 @@ export class FixtureDawamApi implements DawamApi {
    * Test-only V4 Core HR mock mirroring the r2 contract (prefix /api/v1/hr).
    * Enforces role checks, tenant scoping, version/name/id conflicts, and omits salary fields.
    */
-  async requestHr<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const actor = this.requireActor();
+  async requestHr<T>(
+    path: string,
+    init: RequestInit = {},
+    options?: ProtectedRequestOptions,
+  ): Promise<T> {
+    const actor = this.requireActor(options);
     // Ensure canonical context header helper works identically for actor
     buildHrContextHeader(actor);
 

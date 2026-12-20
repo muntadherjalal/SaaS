@@ -100,6 +100,18 @@ export interface AuthSessionResponse {
   csrfToken: string;
 }
 
+export interface SessionProofSnapshot {
+  readonly generation: number;
+  readonly actor: BootstrapActor;
+  readonly csrfToken: string;
+}
+
+export interface ProtectedRequestOptions {
+  generation?: number;
+  expectedActor?: BootstrapActor;
+  csrfToken?: string;
+}
+
 /** The operations the UI needs. Implemented by the real HTTP client and test-only mocks. */
 export interface DawamApi {
   readonly kind: 'api' | 'fixture';
@@ -107,15 +119,28 @@ export interface DawamApi {
   login(input: LoginRequest): Promise<AuthSessionResponse>;
   me(): Promise<AuthSessionResponse>;
   logout(): Promise<void>;
-  bootstrap(): Promise<BootstrapResponse>;
-  postAttendanceEvent(input: AttendanceEventInput): Promise<AttendanceEvent>;
-  listAttendance(): Promise<AttendanceListResponse>;
-  payrollPreview(employeeId: string, month: string): Promise<PayrollPreview>;
+  bootstrap(options?: ProtectedRequestOptions): Promise<BootstrapResponse>;
+  postAttendanceEvent(
+    input: AttendanceEventInput,
+    options?: ProtectedRequestOptions,
+  ): Promise<AttendanceEvent>;
+  listAttendance(options?: ProtectedRequestOptions): Promise<AttendanceListResponse>;
+  payrollPreview(
+    employeeId: string,
+    month: string,
+    options?: ProtectedRequestOptions,
+  ): Promise<PayrollPreview>;
   clearSession?(): void;
   advanceSessionGeneration?(options?: { preserveCsrf?: 'none' | 'logout' | 'active' }): number;
   getSessionGeneration?(): number;
   getVerifiedActor?(): BootstrapActor | null;
-  requestHr?<T>(path: string, init?: RequestInit): Promise<T>;
+  getActiveProof?(): SessionProofSnapshot | null;
+  adoptSession?(session: AuthSessionResponse, expectedGeneration?: number): boolean;
+  requestHr?<T>(
+    path: string,
+    init?: RequestInit,
+    options?: ProtectedRequestOptions,
+  ): Promise<T>;
 }
 
 export function normalizeActor(actor: BootstrapActor): BootstrapActor {

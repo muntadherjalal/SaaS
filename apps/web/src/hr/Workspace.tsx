@@ -6,8 +6,7 @@ import { AlertBanner, Card } from '../ui/primitives';
 import { CompanySettings } from './CompanySettings';
 import { Organization } from './Organization';
 import { People } from './People';
-import { HrBranch, HrCompany, HrDepartment, HrEmployee } from './types';
-import { HrController } from './useHr';
+import { HrController, HrReconciledRecord } from './useHr';
 
 export interface WorkspaceProps {
   messages: Messages;
@@ -19,7 +18,7 @@ export interface WorkspaceProps {
   legacyAttendancePanel: ReactNode;
 }
 
-function recordSummaryName(record: HrCompany | HrBranch | HrDepartment | HrEmployee): string {
+function recordSummaryName(record: HrReconciledRecord): string {
   if ('name' in record) return record.name;
   return record.displayName;
 }
@@ -55,6 +54,8 @@ export function Workspace({
 
   const pending = hr.pendingWrite;
   const showPendingBanner = pending !== null && pending.status !== 'in_flight';
+  // Never render reconciled protected records while locked or offline.
+  const visibleReconciled = !locked ? hr.reconciledRecord : null;
 
   return (
     <>
@@ -99,13 +100,13 @@ export function Workspace({
         <AlertBanner
           variant="warn"
           title={
-            pending.status === 'found'
+            !locked && pending.status === 'found' && visibleReconciled
               ? messages.hrOutcomeFoundTitle
               : messages.hrUnknownOutcomeTitle
           }
           action={
             <div className="btn-row">
-              {pending.status === 'unknown' && (
+              {(pending.status === 'unknown' || locked) && (
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -125,22 +126,30 @@ export function Workspace({
             </div>
           }
         >
-          {pending.status === 'unknown' && (
+          {(pending.status === 'unknown' || locked) && (
             <>
               {messages.hrUnknownOutcomeBody}{' '}
-              <span className="mono">({pending.id})</span>
-            </>
-          )}
-          {pending.status === 'found' && pending.foundRecord && (
-            <>
-              {messages.hrOutcomeFoundBody}{' '}
-              <strong>{recordSummaryName(pending.foundRecord)}</strong>{' '}
               <span className="mono">
-                ({pending.foundRecord.id} · v{pending.foundRecord.version})
+                ({pending.entityType}/{pending.action}: {pending.id})
               </span>
             </>
           )}
-          {pending.status === 'not_found' && (
+          {!locked && pending.status === 'found' && visibleReconciled && (
+            <>
+              {pending.action === 'update'
+                ? messages.hrUpdateOutcomeFoundBody
+                : messages.hrOutcomeFoundBody}{' '}
+              <strong>{recordSummaryName(visibleReconciled)}</strong>{' '}
+              <span className="mono">
+                ({visibleReconciled.id} ·{' '}
+                {pending.previousVersion !== undefined
+                  ? `v${pending.previousVersion} → v${visibleReconciled.version}`
+                  : `v${visibleReconciled.version}`}
+                )
+              </span>
+            </>
+          )}
+          {!locked && pending.status === 'not_found' && (
             <>
               {messages.hrOutcomeNotFoundBody}{' '}
               <span className="mono">({pending.id})</span>

@@ -1,9 +1,10 @@
-import { ApiClientError, isAuthFailureError } from '../api/client';
+import { ApiClientError, isAuthFailureError, isSessionScopeChangedError } from '../api/client';
 import {
   AttendanceEvent,
   AttendanceEventInput,
   AttendanceStatus,
   DawamApi,
+  ProtectedRequestOptions,
 } from '../api/types';
 
 export type OutboxItemStatus = 'pending' | 'syncing' | 'synced' | 'conflict' | 'rejected' | 'failed';
@@ -106,12 +107,14 @@ export interface FlushSummary {
   rejected: number;
   failed: number;
   haltedAuth: boolean;
+  haltedScopeChanged?: boolean;
   cancelled: boolean;
 }
 
 export interface SendItemResult {
   record?: OutboxRecord;
   authFailure: boolean;
+  scopeChanged?: boolean;
   cancelled?: boolean;
 }
 
@@ -376,7 +379,12 @@ export class IndexedDbOutbox {
     clientEventId: string,
     api: DawamApi,
     scope: OutboxScope,
-    options?: { shouldContinue?: () => boolean; claimTtlMs?: number; nowMs?: number },
+    options?: {
+      shouldContinue?: () => boolean;
+      claimTtlMs?: number;
+      nowMs?: number;
+      requestOptions?: ProtectedRequestOptions;
+    },
   ): Promise<SendItemResult> {
     const shouldContinue = options?.shouldContinue;
     if (shouldContinue && !shouldContinue()) {
@@ -420,10 +428,11 @@ export class IndexedDbOutbox {
 
       let response: AttendanceEvent;
       try {
-        response = await api.postAttendanceEvent(syncingRecord.payload);
+        response = await api.postAttendanceEvent(syncingRecord.payload, options?.requestOptions);
       } catch (err) {
-        if (isAuthFailureError(err)) {
+        if (isAuthFailureError(err) || isSessionScopeChangedError(err)) {
           const authErr = err as ApiClientError;
+          const isScope = isSessionScopeChangedError(authErr);
           const finalized = await this.finalizeClaimedSend(
             clientEventId,
             scope,
@@ -433,11 +442,17 @@ export class IndexedDbOutbox {
               status: 'pending',
               attempts: previous.attempts,
               updatedAt: new Date().toISOString(),
-              lastError: 'تتطلب المزامنة إعادة المصادقة أو التحقق من الجلسة الحالية.',
+              lastError: isScope
+                ? 'تغير نطاق الجلسة على الخادم؛ تم إيقاف المزامنة دون إرسال الحدث.'
+                : 'تتطلب المزامنة إعادة المصادقة أو التحقق من الجلسة الحالية.',
               lastErrorCode: authErr.code,
             }),
           );
-          return { record: finalized.record, authFailure: true };
+          return {
+            record: finalized.record,
+            authFailure: !isScope,
+            scopeChanged: isScope,
+          };
         }
 
         const isConflict = err instanceof ApiClientError && err.status === 409;
@@ -498,6 +513,7 @@ export class IndexedDbOutbox {
       syncingStaleMs?: number;
       nowMs?: number;
       shouldContinue?: () => boolean;
+      requestOptions?: ProtectedRequestOptions;
     },
   ): Promise<FlushSummary> {
     const shouldContinue = options?.shouldContinue;
@@ -509,6 +525,7 @@ export class IndexedDbOutbox {
       rejected: 0,
       failed: 0,
       haltedAuth: false,
+      haltedScopeChanged: false,
       cancelled: false,
     };
 
@@ -553,15 +570,24 @@ export class IndexedDbOutbox {
         break;
       }
       summary.attempted += 1;
-      const { record: result, authFailure, cancelled } = await this.sendItem(
+      const { record: result, authFailure, scopeChanged, cancelled } = await this.sendItem(
         item.clientEventId,
         api,
         scope,
-        { shouldContinue, claimTtlMs: options?.syncingStaleMs, nowMs: options?.nowMs },
+        {
+          shouldContinue,
+          claimTtlMs: options?.syncingStaleMs,
+          nowMs: options?.nowMs,
+          requestOptions: options?.requestOptions,
+        },
       );
       if (cancelled) {
         summary.attempted -= 1;
         summary.cancelled = true;
+        break;
+      }
+      if (scopeChanged) {
+        summary.haltedScopeChanged = true;
         break;
       }
       if (authFailure) {
