@@ -12,7 +12,7 @@ import {
   PostgresAuthRepository, PostgresRepository, transaction,
 } from '../src/postgres.ts';
 import { testPassword } from './auth-memory.ts';
-import { api, attemptLogin, capture, host, origin, punch, read, signIn } from './helpers.ts';
+import { api, attemptLogin, capture, host, hrHeaders, origin, punch, read, signIn } from './helpers.ts';
 
 const url = process.env.DAWAM_TEST_DATABASE_URL;
 
@@ -22,9 +22,9 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
   const repository = new PostgresRepository(pool);
   const secondRepository = new PostgresRepository(secondPool);
   const auth = new PostgresAuthRepository(pool);
-  const app = createApp(repository, auth);
+  const app = createApp(repository, auth, { hr: new PostgresHrRepository(pool) });
   const secondAuth = new PostgresAuthRepository(secondPool);
-  const secondApp = createApp(secondRepository, secondAuth);
+  const secondApp = createApp(secondRepository, secondAuth, { hr: new PostgresHrRepository(secondPool) });
   t.after(async () => {
     await Promise.all([app.close(), secondApp.close()]);
     await Promise.all([pool.end(), secondPool.end()]);
@@ -198,7 +198,9 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
 
   const active = await signIn(app, 'employee-3');
   const restartPool = createDemoPool(url, true);
-  const restarted = createApp(new PostgresRepository(restartPool), new PostgresAuthRepository(restartPool));
+  const restarted = createApp(new PostgresRepository(restartPool), new PostgresAuthRepository(restartPool), {
+    hr: new PostgresHrRepository(restartPool),
+  });
   t.after(async () => { await restarted.close(); await restartPool.end(); });
   const resumed = await me(restarted, active.cookie);
   assert.equal(resumed.statusCode, 200);
@@ -213,6 +215,9 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
   await t.test('Core HR tenant scope, version checks, audit, and migration rerun', async () => {
     await pool.query("UPDATE dawam_demo.auth_accounts SET role = 'admin' WHERE username = 'admin-2'");
     await assertHrRepository(pool, secondPool);
+  });
+  await t.test('Core HR HTTP uses PostgreSQL for bound reads, tenant writes, and atomic versioned audit', async () => {
+    await assertHrHttp(pool, app, secondApp);
   });
 });
 
@@ -362,6 +367,86 @@ async function assertHrRepository(pool: Pool, secondPool: Pool): Promise<void> {
     '(SELECT count(*)::integer FROM dawam_demo.auth_accounts) AS accounts',
   );
   assert.deepEqual(counts, { employees: 3, accounts: 7 });
+}
+
+async function assertHrHttp(pool: Pool, app: ReturnType<typeof createApp>, secondApp: ReturnType<typeof createApp>): Promise<void> {
+  const prefix = api + '/hr';
+  const adminSession = await signIn(app, 'admin');
+  const otherSession = await signIn(secondApp, 'admin-2');
+  const admin = hrHeaders(adminSession);
+  const other = hrHeaders(otherSession);
+  const employee = hrHeaders(await signIn(app, 'employee-3'));
+  const accountant = hrHeaders(await signIn(app, 'accountant'));
+  const get = (path: string, headers = admin) => app.inject({ url: prefix + path, headers });
+  const write = (path: string, payload: object, target = app) =>
+    target.inject({ method: 'POST', url: prefix + path, headers: admin, payload });
+
+  const digest = createHash('sha256').update(Buffer.from(otherSession.cookie.split('=')[1]!, 'base64url')).digest();
+  const sessionClock = () => pool.query<{ last_seen_at: Date }>(
+    'SELECT last_seen_at FROM dawam_demo.auth_sessions WHERE token_digest = $1', [digest],
+  );
+  const clockBefore = (await sessionClock()).rows[0]!.last_seen_at;
+  const invalidProof = await get('/company', { ...other, 'x-dawam-csrf': adminSession.csrf });
+  assert.equal(invalidProof.statusCode, 403);
+  assert.equal(invalidProof.json().error.code, 'CSRF_INVALID');
+  assert.deepEqual((await sessionClock()).rows[0]!.last_seen_at, clockBefore);
+  const contextChanged = await get('/company', { ...other, 'x-dawam-hr-context': admin['x-dawam-hr-context'] });
+  assert.equal(contextChanged.statusCode, 409);
+  assert.equal(contextChanged.json().error.code, 'SESSION_SCOPE_CHANGED');
+  assert.equal((await get('/company', admin)).json().id, 'company-1');
+  assert.equal((await get('/company', other)).json().id, 'company-2');
+
+  const profile = await get('/employees/me', employee);
+  assert.equal(profile.statusCode, 200);
+  assert.deepEqual(profile.json(), {
+    id: 'employee-3', displayName: 'Existing Employee 3', branchId: 'branch-2', departmentId: null, jobTitle: null, version: 1,
+  });
+  const directory = await get('/employees?branchId=branch-1', accountant);
+  assert.equal(directory.statusCode, 200);
+  assert.equal(directory.json().total, 2);
+  assert.deepEqual(Object.keys(directory.json().items[0]).sort(),
+    ['branchId', 'departmentId', 'displayName', 'id', 'jobTitle', 'version']);
+  const foreign = await get('/employees/employee-3');
+  const missing = await get('/employees/missing');
+  assert.equal(foreign.statusCode, 404);
+  assert.deepEqual(foreign.json(), missing.json());
+  assert.deepEqual((await get('/employees?branchId=branch-2')).json(), missing.json());
+  assert.equal((await write('/employees', { displayName: 'Synthetic', payPolicy: 'hourly', payRate: 1 })).statusCode, 404);
+  const { rows: [counts] } = await pool.query(
+    'SELECT (SELECT count(*)::integer FROM dawam_demo.employees) AS employees, ' +
+    '(SELECT count(*)::integer FROM dawam_demo.auth_accounts) AS accounts',
+  );
+  assert.deepEqual(counts, { employees: 3, accounts: 7 });
+
+  const id = '00000000-0000-4000-8000-000000000050';
+  const departmentPath = '/departments/' + id;
+  const created = await write('/departments', { id, name: '  Route Audit  ' });
+  assert.equal(created.statusCode, 201);
+  assert.equal(created.headers['cache-control'], 'no-store');
+  assert.deepEqual(created.json(), { id, name: 'Route Audit', version: 1 });
+  assert.equal((await get(departmentPath, other)).statusCode, 404);
+  const [first, second] = await Promise.all([
+    write(departmentPath + '/update', { name: 'Route Audit A', version: 1 }),
+    write(departmentPath + '/update', { name: 'Route Audit B', version: 1 }, secondApp),
+  ]);
+  assert.deepEqual([first.statusCode, second.statusCode].sort(), [200, 409]);
+  const winner = first.statusCode === 200 ? first : second;
+  const loser = first.statusCode === 409 ? first : second;
+  assert.equal(loser.json().error.code, 'VERSION_CONFLICT');
+  const updated = await get(departmentPath, accountant);
+  assert.equal(updated.statusCode, 200);
+  assert.deepEqual(updated.json(), winner.json());
+  const unchanged = await write(departmentPath + '/update', { name: winner.json().name, version: 2 }, secondApp);
+  assert.equal(unchanged.statusCode, 200);
+  assert.deepEqual(unchanged.json(), winner.json());
+  const { rows: audit } = await pool.query(
+    "SELECT actor_username, action, resulting_version, changed_fields FROM dawam_demo.hr_audit " +
+    "WHERE company_id = 'company-1' AND entity_type = 'department' AND entity_id = $1 ORDER BY resulting_version", [id],
+  );
+  assert.deepEqual(audit, [
+    { actor_username: 'admin', action: 'create', resulting_version: 1, changed_fields: ['name'] },
+    { actor_username: 'admin', action: 'update', resulting_version: 2, changed_fields: ['name'] },
+  ]);
 }
 
 async function assertAccountConstraints(pool: Pool, auth: PostgresAuthRepository): Promise<void> {

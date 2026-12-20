@@ -35,7 +35,7 @@ Migration applies the attendance, authentication, and Core HR schemas in a singl
 
 ## V4-001a verification and handoff
 
-The approved r2 activation, issue #17, and exact path claim are on the coordination ref. The API worktree baseline is `f10100db2147843d7d5c9f1a5936267292056860` on `feat/v4-core-hr-api`. This stage adds the data layer for company settings, organization, and existing profiles. Route registration and employee creation remain gated.
+The approved r2 activation, issue #17, and exact path claim are on the coordination ref. The API worktree baseline is `f10100db2147843d7d5c9f1a5936267292056860` on `feat/v4-core-hr-api`. V4-001a added the data layer for company settings, organization, and existing profiles.
 
 Local checks on Windows with Node.js 24.15.0 passed typecheck and build. The implementation process reported 22 passed, zero failed, and one PostgreSQL skip. The owner subsequently ran the full suite against a fresh disposable V4 PostgreSQL database and reported 26 passed, zero failed, and zero skipped. That run included fresh and populated migration, exact database identity, collision rollback, concurrent migrations, tenant scope, version checks, audit atomicity, and rerun preservation. The checkpoint path list was checked against the r2 manifest, and migrations 001 and 002 matched the pinned baseline checkout byte for byte. V4-001a passed its stage gates. Independent implementation review belongs to V4-003.
 
@@ -48,5 +48,11 @@ npm.cmd test
 ```
 
 The PostgreSQL suite covers fresh, populated, repeated, and concurrent migration, tenant-scoped repository operations, constraint enforcement, audit rollback, and the legacy attendance/session regressions. Report counts and the PostgreSQL result without connection details. Use a new disposable database for subsequent verification.
+
+## V4-001b verification and handoff
+
+The HR API under `/api/v1/hr` serves company settings, branch and department directories, and existing employee profiles. Every registered HR route requires the current session, its `X-Dawam-CSRF` proof, and canonical `X-Dawam-HR-Context`. Admins can edit company settings and existing profiles and create or rename organizational units. Accountants have directory read access, employees can read their own profile, and all four roles can read company display settings. Employee creation remains prohibited.
+
+Local checks passed typecheck and build. The API run reported 29 passed, zero failed, and one PostgreSQL skip. V4-001b adds HTTP integration assertions to the sequential PostgreSQL suite for live session binding, tenant boundaries, concurrent updates, and audit rows. Those assertions still need the owner-local run above against a new disposable V4 database. V4-003 owns independent review and combined integration verification.
 
 Cookies are scoped by host and path and can be sent to another service on the same host at a different TCP port. Combined browser and proxy verification belongs to the integration gate. The cookie omits Secure for the approved loopback HTTP pilot. An eventual HTTPS design requires Secure. Single-process login limits reset on process restart. A kiosk login establishes a synthetic device-account identity, and DEMO PIN/QR simulate presence verification. MFA, reset, registration, device enrollment, and production deployment are outside this pilot.

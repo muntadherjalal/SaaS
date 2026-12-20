@@ -1,11 +1,14 @@
 import Fastify from 'fastify';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import { AuthService, cookieAttributes, cookieName, cookieToken, publicActor } from './auth.ts';
 import type { AuthenticatedSession, AuthRepository, Principal } from './auth.ts';
 import { apiHost, apiPort, browserOrigin } from './config.ts';
 import { ApiError, calculatePayroll, parseOccurredAt } from './domain.ts';
 import type { EventInput } from './domain.ts';
 import type { Employee } from './fixtures.ts';
+import type { HrRepository } from './hr/repository.ts';
+import { registerHrRoutes } from './hr/routes.ts';
+import { requireHrContext } from './hr/validation.ts';
 import type { AttendanceRepository } from './repository.ts';
 
 declare module 'fastify' {
@@ -90,11 +93,24 @@ async function findEmployee(repository: AttendanceRepository, actor: Principal, 
   return employee;
 }
 
-export function createApp(repository: AttendanceRepository, authRepository: AuthRepository, auth = new AuthService(authRepository)) {
+export function createApp(
+  repository: AttendanceRepository,
+  authRepository: AuthRepository,
+  { auth = new AuthService(authRepository), hr }: { auth?: AuthService; hr?: HrRepository } = {},
+) {
   const app = Fastify({
     bodyLimit: 16 * 1024,
     trustProxy: false,
+    routerOptions: { maxParamLength: 1024 },
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: false } },
+    frameworkErrors(error, request, response) {
+      // Malformed URL components can fail in the router before request hooks run.
+      const reply = response as FastifyReply;
+      if (!hr || !/^\/api\/v1\/hr(?:[/?#%\\]|$)/.test(request.url)) return reply.send(error);
+      return reply.header('Cache-Control', 'no-store').code(400).send({
+        error: { code: 'INVALID_REQUEST', message: 'The request does not match the API contract.' },
+      });
+    },
   });
   app.decorateRequest('authSession', null);
 
@@ -107,7 +123,7 @@ export function createApp(repository: AttendanceRepository, authRepository: Auth
     if (status >= 400 && status < 500) {
       return reply.code(status).send({ error: { code: 'INVALID_REQUEST', message: 'The request does not match the API contract.' } });
     }
-    request.log.error('V2 API request failed');
+    request.log.error('V4 API request failed');
     return reply.code(500).send({ error: { code: 'INTERNAL_ERROR', message: 'The demo API could not complete this request.' } });
   });
 
@@ -148,6 +164,20 @@ export function createApp(repository: AttendanceRepository, authRepository: Auth
       await auth.logout(cookieToken(request.headers.cookie), distinctHeader(request, 'x-dawam-csrf'));
       return reply.header('Set-Cookie', cookieName + '=; Max-Age=0; ' + cookieAttributes).code(204).send();
     });
+
+    if (hr) api.register(async (hrApi) => {
+      hrApi.addHook('onRequest', async (request) => {
+        if (request.method === 'POST') {
+          requireOrigin(request);
+          requireJson(request);
+        }
+        request.authSession = await auth.authenticate(
+          cookieToken(request.headers.cookie), true, distinctHeader(request, 'x-dawam-csrf'),
+        );
+        requireHrContext(distinctHeader(request, 'x-dawam-hr-context'), request.authSession.principal);
+      });
+      registerHrRoutes(hrApi, hr, (request) => sessionOf(request).principal);
+    }, { prefix: '/hr' });
 
     api.register(async (protectedApi) => {
       protectedApi.addHook('onRequest', async (request) => {

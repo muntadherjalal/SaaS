@@ -1,11 +1,12 @@
 import { createApp } from './app.ts';
 import { apiHost, apiPort, assertAuthRuntime } from './config.ts';
+import { PostgresHrRepository } from './hr/postgres.ts';
 import { assertRuntimeSchema, createDemoPool, PostgresAuthRepository, PostgresRepository } from './postgres.ts';
 
 async function main(): Promise<void> {
   assertAuthRuntime(process.env);
   const pool = createDemoPool(process.env.DATABASE_URL);
-  const app = createApp(new PostgresRepository(pool), new PostgresAuthRepository(pool));
+  const app = createApp(new PostgresRepository(pool), new PostgresAuthRepository(pool), { hr: new PostgresHrRepository(pool) });
   app.addHook('onClose', async () => pool.end());
 
   try {

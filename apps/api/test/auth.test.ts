@@ -132,7 +132,7 @@ test('unknown, wrong-password and disabled accounts have a generic failure with 
     calls.push(verifier.salt);
     return verifyPassword(password, verifier);
   });
-  const app = createApp(new MemoryRepository(), repository, auth);
+  const app = createApp(new MemoryRepository(), repository, { auth });
   t.after(() => app.close());
 
   const wrong = await attemptLogin(app, 'employee-1', 'wrong-synthetic-input');
@@ -215,7 +215,7 @@ test('username rate limit normalizes input, resets on success and expires withou
   let now = 0;
   const repository = new MemoryAuthRepository();
   const auth = new AuthService(repository, new LoginLimits(() => now), async (password) => password === testPassword);
-  const app = createApp(new MemoryRepository(), repository, auth);
+  const app = createApp(new MemoryRepository(), repository, { auth });
   t.after(() => app.close());
   for (let attempt = 0; attempt < 4; attempt++) {
     assert.equal((await attemptLogin(app, '  EMPLOYEE-1 ', 'wrong')).statusCode, 401);
@@ -235,7 +235,7 @@ test('username rate limit normalizes input, resets on success and expires withou
 test('login IP budget ignores forwarding headers and limits admitted attempts', async (t) => {
   const repository = new MemoryAuthRepository();
   const auth = new AuthService(repository, new LoginLimits(), async () => false);
-  const app = createApp(new MemoryRepository(), repository, auth);
+  const app = createApp(new MemoryRepository(), repository, { auth });
   t.after(() => app.close());
   for (let attempt = 0; attempt <= 30; attempt++) {
     const response = await app.inject({
@@ -287,7 +287,7 @@ test('KDF admission rejects a third login immediately and releases capacity even
       active--;
     }
   });
-  const app = createApp(new MemoryRepository(), repo, auth);
+  const app = createApp(new MemoryRepository(), repo, { auth });
   t.after(() => app.close());
   const first = attemptLogin(app, 'employee-1');
   const second = attemptLogin(app, 'employee-2');
