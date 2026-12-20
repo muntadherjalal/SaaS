@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createHrClient } from '../hr/client';
 import { ApiClientError, HttpDawamApi, isSessionRevokedError } from './client';
 
 describe('HttpDawamApi (V2 Auth)', () => {
@@ -575,5 +576,132 @@ describe('HttpDawamApi (V2 Auth)', () => {
     // Proof is cleared rather than silently mutating in-place for concurrent callers
     expect(api.getActiveProof()).toBeNull();
     await expect(api.bootstrap()).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+  });
+
+  it('F01 (r2-A1): keeps proof invalidated across TWO consecutive B /me responses and TWO rotated A /me responses, blocking HR reads/writes before dispatch', async () => {
+    const actorA = { id: 'admin', role: 'admin' as const, companyId: 'company-1' };
+    const actorB = { id: 'accountant', role: 'accountant' as const, companyId: 'company-1' };
+
+    const fetchMock = vi
+      .fn()
+      // 1. Login as actor A (csrf-A1)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ actor: actorA, csrfToken: 'csrf-A1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 2. First concurrent /me returns B (csrf-B1)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ actor: actorB, csrfToken: 'csrf-B1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 3. SECOND concurrent /me ALSO returns B (csrf-B1) — must NOT repopulate activeProof!
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ actor: actorB, csrfToken: 'csrf-B1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 4. Fresh login as actor A (csrf-A1b) in a new generation
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ actor: actorA, csrfToken: 'csrf-A1b' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 5. First concurrent /me returns rotated A (csrf-A2)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ actor: actorA, csrfToken: 'csrf-A2' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 6. SECOND concurrent /me ALSO returns rotated A (csrf-A2) — must NOT repopulate activeProof!
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ actor: actorA, csrfToken: 'csrf-A2' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    const hr = createHrClient(api);
+
+    await api.login({ username: 'admin', password: 'synthetic-password-123' });
+    const genA = api.getSessionGeneration();
+    const optsA = { generation: genA, expectedActor: actorA, csrfToken: 'csrf-A1' };
+
+    // Two consecutive B /me responses in A's generation
+    await api.me();
+    expect(api.getActiveProof()).toBeNull();
+    const secondMeB = await api.me();
+    expect(secondMeB.actor.id).toBe('accountant');
+    expect(api.getActiveProof()).toBeNull();
+
+    // HR reads and writes bound to A (and even unbound calls) MUST be blocked BEFORE dispatch
+    await expect(hr.getCompany(optsA)).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    await expect(hr.listEmployees({ page: 1 }, optsA)).rejects.toMatchObject({
+      status: 401,
+      code: 'AUTH_REQUIRED',
+    });
+    await expect(
+      hr.updateCompany(
+        { displayName: 'Should Not Send', preferredLocale: 'ar', accent: 'blue', version: 1 },
+        optsA,
+      ),
+    ).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    await expect(
+      hr.createBranch({ id: '22222222-2222-4222-8222-222222222222', name: 'Blocked' }, optsA),
+    ).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    // Even if caller omitted options, poisoned generation blocks before dispatch
+    await expect(hr.getCompany()).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Even after advancing generation and adopting B, A's stale optsA is still blocked BEFORE dispatch
+    api.advanceSessionGeneration({ preserveCsrf: 'none' });
+    expect(api.adoptSession(secondMeB)).toBe(true);
+    await expect(hr.listEmployees({ page: 1 }, optsA)).rejects.toMatchObject({
+      status: 401,
+      code: 'AUTH_REQUIRED',
+    });
+    await expect(
+      hr.updateCompany(
+        { displayName: 'Wrong Actor', preferredLocale: 'ar', accent: 'blue', version: 1 },
+        { generation: api.getSessionGeneration(), expectedActor: actorA, csrfToken: 'csrf-A1' },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'SESSION_SCOPE_CHANGED' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Now test TWO consecutive rotated A /me responses (csrf-A2) while UI expects A (csrf-A1b)
+    api.advanceSessionGeneration({ preserveCsrf: 'none' });
+    await api.login({ username: 'admin', password: 'synthetic-password-123' });
+    const genA2 = api.getSessionGeneration();
+    const optsA1b = { generation: genA2, expectedActor: actorA, csrfToken: 'csrf-A1b' };
+
+    await api.me();
+    expect(api.getActiveProof()).toBeNull();
+    const secondMeA2 = await api.me();
+    expect(secondMeA2.csrfToken).toBe('csrf-A2');
+    expect(api.getActiveProof()).toBeNull();
+
+    // HR reads and writes bound to A1b are blocked BEFORE dispatch
+    await expect(hr.listBranches({ page: 1 }, optsA1b)).rejects.toMatchObject({
+      status: 401,
+      code: 'AUTH_REQUIRED',
+    });
+    await expect(
+      hr.createDepartment({ id: '33333333-3333-4333-8333-333333333333', name: 'Blocked' }, optsA1b),
+    ).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+
+    // Even if rotated A2 is explicitly adopted in same/new gen, old csrf-A1b option is blocked before dispatch
+    api.adoptSession(secondMeA2);
+    await expect(
+      hr.listBranches({ page: 1 }, { generation: api.getSessionGeneration(), expectedActor: actorA, csrfToken: 'csrf-A1b' }),
+    ).rejects.toMatchObject({ status: 403, code: 'CSRF_INVALID' });
+    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 });

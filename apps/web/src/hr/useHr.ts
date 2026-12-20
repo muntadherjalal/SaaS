@@ -8,6 +8,7 @@ import {
   AuthSessionResponse,
   BootstrapActor,
   DawamApi,
+  ProtectedRequestOptions,
   isSameActorTuple,
   normalizeActor,
 } from '../api/types';
@@ -60,12 +61,20 @@ export interface HrActionResult<T> {
   unknownOutcome?: boolean;
 }
 
+export interface AcceptedUiSession {
+  readonly uiGen: number;
+  readonly apiGen: number;
+  readonly actor: BootstrapActor;
+  readonly csrfToken: string;
+}
+
 export interface UseHrOptions {
   api: DawamApi;
   sessionActor: BootstrapActor | null;
   authStatus: 'checking' | 'unauthenticated' | 'authenticated' | 'offline_logout_locked';
   isOnline: boolean;
   sessionGenRef: MutableRefObject<number>;
+  acceptedSessionRef: MutableRefObject<AcceptedUiSession | null>;
   onAuthFailure: (message?: string) => void;
   onScopeChanged: (freshSession?: AuthSessionResponse) => Promise<void>;
   onCompanyLoaded: (company: HrCompany | null) => void;
@@ -151,6 +160,7 @@ export function useHr({
   authStatus,
   isOnline,
   sessionGenRef,
+  acceptedSessionRef,
   onAuthFailure,
   onScopeChanged,
   onCompanyLoaded,
@@ -319,40 +329,61 @@ export function useHr({
     return true;
   }, [authStatus, sessionActor, isOnline, connectivityLocked, api]);
 
+  /**
+   * Resolves ProtectedRequestOptions strictly from the calling UI's accepted session binding
+   * (never borrowing mutable api.getActiveProof() after concurrent /me responses).
+   */
+  const resolveUiRequestOptions = useCallback(
+    (expectedUiGen: number): ProtectedRequestOptions | null => {
+      const accepted = acceptedSessionRef.current;
+      if (!accepted || !sessionActor) return null;
+      if (accepted.uiGen !== expectedUiGen) return null;
+      if (!isSameActorTuple(accepted.actor, sessionActor)) return null;
+      return {
+        generation: accepted.apiGen,
+        expectedActor: normalizeActor(accepted.actor),
+        csrfToken: accepted.csrfToken,
+      };
+    },
+    [acceptedSessionRef, sessionActor],
+  );
+
   const verifyBeforeWrite = useCallback(
-    async (gen: number, epoch: number): Promise<boolean> => {
-      if (!sessionActor) return false;
-      const expectedCsrf = api.getActiveProof?.()?.csrfToken ?? null;
+    async (gen: number, epoch: number): Promise<ProtectedRequestOptions | null> => {
+      const bound = resolveUiRequestOptions(gen);
+      if (!bound || !sessionActor) return null;
       try {
         const meRes = await api.me();
-        if (!isCurrent(gen, epoch)) return false;
+        if (!isCurrent(gen, epoch)) return null;
         if (
-          !isSameActorTuple(meRes.actor, sessionActor) ||
-          (expectedCsrf && meRes.csrfToken !== expectedCsrf)
+          !isSameActorTuple(meRes.actor, bound.expectedActor) ||
+          meRes.csrfToken !== bound.csrfToken
         ) {
           clearHrState({ preservePendingWrite: false, markSessionEnded: true });
           await onScopeChanged(meRes);
-          return false;
+          return null;
         }
-        return true;
+        return bound;
       } catch (err) {
         handleHrError(err, gen, epoch);
-        return false;
+        return null;
       }
     },
-    [api, sessionActor, isCurrent, clearHrState, onScopeChanged, handleHrError],
+    [resolveUiRequestOptions, sessionActor, api, isCurrent, clearHrState, onScopeChanged, handleHrError],
   );
 
   const loadCompany = useCallback(async (): Promise<HrCompany | null> => {
     if (!canRunHrRequest()) return null;
     const gen = sessionGenRef.current;
     const epoch = hrEpochRef.current;
+    const reqOpts = resolveUiRequestOptions(gen);
+    if (!reqOpts) return null;
     const seq = ++companySeqRef.current;
 
     setCompanyLoading(true);
     setCompanyError(null);
     try {
-      const data = await hrClient.getCompany();
+      const data = await hrClient.getCompany(reqOpts);
       if (!isCurrent(gen, epoch) || seq !== companySeqRef.current) return null;
       setCompany(data);
       onCompanyLoaded(data);
@@ -368,7 +399,15 @@ export function useHr({
         setCompanyLoading(false);
       }
     }
-  }, [canRunHrRequest, sessionGenRef, hrClient, isCurrent, onCompanyLoaded, handleHrError]);
+  }, [
+    canRunHrRequest,
+    sessionGenRef,
+    resolveUiRequestOptions,
+    hrClient,
+    isCurrent,
+    onCompanyLoaded,
+    handleHrError,
+  ]);
 
   /**
    * Dedicated unfiltered overview totals query (independent of filtered People/Organization list state).
@@ -377,14 +416,16 @@ export function useHr({
     if (!canRunHrRequest()) return;
     const gen = sessionGenRef.current;
     const epoch = hrEpochRef.current;
+    const reqOpts = resolveUiRequestOptions(gen);
+    if (!reqOpts) return;
     const seq = ++overviewSeqRef.current;
 
     setOverviewLoading(true);
     try {
       const [br, dep, emp] = await Promise.all([
-        hrClient.listBranches({ page: 1, pageSize: 1 }),
-        hrClient.listDepartments({ page: 1, pageSize: 1 }),
-        hrClient.listEmployees({ page: 1, pageSize: 1 }),
+        hrClient.listBranches({ page: 1, pageSize: 1 }, reqOpts),
+        hrClient.listDepartments({ page: 1, pageSize: 1 }, reqOpts),
+        hrClient.listEmployees({ page: 1, pageSize: 1 }, reqOpts),
       ]);
       if (!isCurrent(gen, epoch) || seq !== overviewSeqRef.current) return;
       setOverviewTotals({
@@ -399,23 +440,28 @@ export function useHr({
         setOverviewLoading(false);
       }
     }
-  }, [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError]);
+  }, [canRunHrRequest, sessionGenRef, resolveUiRequestOptions, hrClient, isCurrent, handleHrError]);
 
   const loadBranches = useCallback(
     async (query?: HrListQuery): Promise<HrListResponse<HrBranch> | null> => {
       if (!canRunHrRequest()) return null;
       const gen = sessionGenRef.current;
       const epoch = hrEpochRef.current;
+      const reqOpts = resolveUiRequestOptions(gen);
+      if (!reqOpts) return null;
       const seq = ++branchesSeqRef.current;
 
       setBranchesLoading(true);
       setBranchesError(null);
       try {
-        const data = await hrClient.listBranches({
-          page: query?.page ?? 1,
-          pageSize: query?.pageSize ?? DEFAULT_HR_PAGE_SIZE,
-          q: query?.q,
-        });
+        const data = await hrClient.listBranches(
+          {
+            page: query?.page ?? 1,
+            pageSize: query?.pageSize ?? DEFAULT_HR_PAGE_SIZE,
+            q: query?.q,
+          },
+          reqOpts,
+        );
         if (!isCurrent(gen, epoch) || seq !== branchesSeqRef.current) return null;
         setBranches(data);
         return data;
@@ -431,7 +477,7 @@ export function useHr({
         }
       }
     },
-    [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError],
+    [canRunHrRequest, sessionGenRef, resolveUiRequestOptions, hrClient, isCurrent, handleHrError],
   );
 
   const loadDepartments = useCallback(
@@ -439,16 +485,21 @@ export function useHr({
       if (!canRunHrRequest()) return null;
       const gen = sessionGenRef.current;
       const epoch = hrEpochRef.current;
+      const reqOpts = resolveUiRequestOptions(gen);
+      if (!reqOpts) return null;
       const seq = ++departmentsSeqRef.current;
 
       setDepartmentsLoading(true);
       setDepartmentsError(null);
       try {
-        const data = await hrClient.listDepartments({
-          page: query?.page ?? 1,
-          pageSize: query?.pageSize ?? DEFAULT_HR_PAGE_SIZE,
-          q: query?.q,
-        });
+        const data = await hrClient.listDepartments(
+          {
+            page: query?.page ?? 1,
+            pageSize: query?.pageSize ?? DEFAULT_HR_PAGE_SIZE,
+            q: query?.q,
+          },
+          reqOpts,
+        );
         if (!isCurrent(gen, epoch) || seq !== departmentsSeqRef.current) return null;
         setDepartments(data);
         return data;
@@ -464,7 +515,7 @@ export function useHr({
         }
       }
     },
-    [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError],
+    [canRunHrRequest, sessionGenRef, resolveUiRequestOptions, hrClient, isCurrent, handleHrError],
   );
 
   const loadEmployees = useCallback(
@@ -472,18 +523,23 @@ export function useHr({
       if (!canRunHrRequest()) return null;
       const gen = sessionGenRef.current;
       const epoch = hrEpochRef.current;
+      const reqOpts = resolveUiRequestOptions(gen);
+      if (!reqOpts) return null;
       const seq = ++employeesSeqRef.current;
 
       setEmployeesLoading(true);
       setEmployeesError(null);
       try {
-        const data = await hrClient.listEmployees({
-          page: query?.page ?? 1,
-          pageSize: query?.pageSize ?? DEFAULT_HR_PAGE_SIZE,
-          q: query?.q,
-          branchId: query?.branchId,
-          departmentId: query?.departmentId,
-        });
+        const data = await hrClient.listEmployees(
+          {
+            page: query?.page ?? 1,
+            pageSize: query?.pageSize ?? DEFAULT_HR_PAGE_SIZE,
+            q: query?.q,
+            branchId: query?.branchId,
+            departmentId: query?.departmentId,
+          },
+          reqOpts,
+        );
         if (!isCurrent(gen, epoch) || seq !== employeesSeqRef.current) return null;
         setEmployees(data);
         return data;
@@ -499,19 +555,21 @@ export function useHr({
         }
       }
     },
-    [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError],
+    [canRunHrRequest, sessionGenRef, resolveUiRequestOptions, hrClient, isCurrent, handleHrError],
   );
 
   const loadOwnProfile = useCallback(async (): Promise<HrEmployee | null> => {
     if (!canRunHrRequest()) return null;
     const gen = sessionGenRef.current;
     const epoch = hrEpochRef.current;
+    const reqOpts = resolveUiRequestOptions(gen);
+    if (!reqOpts) return null;
     const seq = ++ownProfileSeqRef.current;
 
     setOwnProfileLoading(true);
     setOwnProfileError(null);
     try {
-      const data = await hrClient.getMyProfile();
+      const data = await hrClient.getMyProfile(reqOpts);
       if (!isCurrent(gen, epoch) || seq !== ownProfileSeqRef.current) return null;
       setOwnProfile(data);
       return data;
@@ -526,18 +584,20 @@ export function useHr({
         setOwnProfileLoading(false);
       }
     }
-  }, [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError]);
+  }, [canRunHrRequest, sessionGenRef, resolveUiRequestOptions, hrClient, isCurrent, handleHrError]);
 
   const loadReferenceLookups = useCallback(async () => {
     if (!canRunHrRequest()) return;
     const gen = sessionGenRef.current;
     const epoch = hrEpochRef.current;
+    const reqOpts = resolveUiRequestOptions(gen);
+    if (!reqOpts) return;
     const seq = ++lookupsSeqRef.current;
 
     try {
       const [br, dep] = await Promise.all([
-        hrClient.listBranches({ page: 1, pageSize: 100 }),
-        hrClient.listDepartments({ page: 1, pageSize: 100 }),
+        hrClient.listBranches({ page: 1, pageSize: 100 }, reqOpts),
+        hrClient.listDepartments({ page: 1, pageSize: 100 }, reqOpts),
       ]);
       if (!isCurrent(gen, epoch) || seq !== lookupsSeqRef.current) return;
       setBranchLookup(br.items);
@@ -545,15 +605,17 @@ export function useHr({
     } catch (err) {
       handleHrError(err, gen, epoch);
     }
-  }, [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError]);
+  }, [canRunHrRequest, sessionGenRef, resolveUiRequestOptions, hrClient, isCurrent, handleHrError]);
 
   const getEmployeeDetail = useCallback(
     async (id: string): Promise<HrActionResult<HrEmployee>> => {
       if (!canRunHrRequest()) return { ok: false, aborted: true };
       const gen = sessionGenRef.current;
       const epoch = hrEpochRef.current;
+      const reqOpts = resolveUiRequestOptions(gen);
+      if (!reqOpts) return { ok: false, aborted: true };
       try {
-        const data = await hrClient.getEmployee(id);
+        const data = await hrClient.getEmployee(id, reqOpts);
         if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
         return { ok: true, data };
       } catch (err) {
@@ -562,13 +624,14 @@ export function useHr({
         return { ok: false, error: handled };
       }
     },
-    [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError],
+    [canRunHrRequest, sessionGenRef, resolveUiRequestOptions, hrClient, isCurrent, handleHrError],
   );
 
   /**
    * Global single-flight HR write executor (r2-A1 F02-F03):
    * - Assigns a unique dispatchId and acquires synchronous single-flight lock before any await.
    * - Rejects any overlapping write while another write is in-flight or unresolved (never replaces or clears).
+   * - Binds every write to the calling UI's accepted ProtectedRequestOptions (actor, CSRF, generation).
    * - Preserves minimal scoped recovery metadata BEFORE network dispatch.
    * - Only matching dispatchId may update or clear active tracking; dismissed/late settlements are ignored.
    */
@@ -580,7 +643,7 @@ export function useHr({
         id: string;
         previousVersion?: number;
       },
-      dispatch: () => Promise<T>,
+      dispatch: (reqOpts: ProtectedRequestOptions) => Promise<T>,
       onSuccess?: (result: T) => void,
     ): Promise<HrActionResult<T>> => {
       if (!canRunHrRequest() || !sessionActor) return { ok: false, aborted: true };
@@ -603,8 +666,8 @@ export function useHr({
       const gen = sessionGenRef.current;
       const epoch = hrEpochRef.current;
 
-      const verified = await verifyBeforeWrite(gen, epoch);
-      if (!verified || !isCurrent(gen, epoch) || writeLockDispatchIdRef.current !== dispatchId) {
+      const boundOpts = await verifyBeforeWrite(gen, epoch);
+      if (!boundOpts || !isCurrent(gen, epoch) || writeLockDispatchIdRef.current !== dispatchId) {
         if (writeLockDispatchIdRef.current === dispatchId && activeWriteRef.current === null) {
           writeLockDispatchIdRef.current = null;
         }
@@ -628,7 +691,7 @@ export function useHr({
       const isSameDispatch = () => activeWriteRef.current?.dispatchId === dispatchId;
 
       try {
-        const result = await dispatch();
+        const result = await dispatch(boundOpts);
         // Never allow late/dismissed/foreign dispatch settlement to touch tracking.
         if (gen !== sessionGenRef.current || !isSameDispatch()) {
           return { ok: false, aborted: true };
@@ -711,7 +774,7 @@ export function useHr({
           id: companyId,
           previousVersion: input.version,
         },
-        () => hrClient.updateCompany(input),
+        (reqOpts) => hrClient.updateCompany(input, reqOpts),
         (updated) => {
           setCompany(updated);
           onCompanyLoaded(updated);
@@ -725,7 +788,7 @@ export function useHr({
     async (input: HrNamedCreateInput): Promise<HrActionResult<HrBranch>> =>
       executeTrackedWrite(
         { entityType: 'branch', action: 'create', id: input.id },
-        () => hrClient.createBranch(input),
+        (reqOpts) => hrClient.createBranch(input, reqOpts),
       ),
     [executeTrackedWrite, hrClient],
   );
@@ -734,7 +797,7 @@ export function useHr({
     async (id: string, input: HrNamedUpdateInput): Promise<HrActionResult<HrBranch>> =>
       executeTrackedWrite(
         { entityType: 'branch', action: 'update', id, previousVersion: input.version },
-        () => hrClient.updateBranch(id, input),
+        (reqOpts) => hrClient.updateBranch(id, input, reqOpts),
       ),
     [executeTrackedWrite, hrClient],
   );
@@ -743,7 +806,7 @@ export function useHr({
     async (input: HrNamedCreateInput): Promise<HrActionResult<HrDepartment>> =>
       executeTrackedWrite(
         { entityType: 'department', action: 'create', id: input.id },
-        () => hrClient.createDepartment(input),
+        (reqOpts) => hrClient.createDepartment(input, reqOpts),
       ),
     [executeTrackedWrite, hrClient],
   );
@@ -752,7 +815,7 @@ export function useHr({
     async (id: string, input: HrNamedUpdateInput): Promise<HrActionResult<HrDepartment>> =>
       executeTrackedWrite(
         { entityType: 'department', action: 'update', id, previousVersion: input.version },
-        () => hrClient.updateDepartment(id, input),
+        (reqOpts) => hrClient.updateDepartment(id, input, reqOpts),
       ),
     [executeTrackedWrite, hrClient],
   );
@@ -761,7 +824,7 @@ export function useHr({
     async (id: string, input: HrEmployeeUpdateInput): Promise<HrActionResult<HrEmployee>> =>
       executeTrackedWrite(
         { entityType: 'employee', action: 'update', id, previousVersion: input.version },
-        () => hrClient.updateEmployee(id, input),
+        (reqOpts) => hrClient.updateEmployee(id, input, reqOpts),
       ),
     [executeTrackedWrite, hrClient],
   );
@@ -773,14 +836,15 @@ export function useHr({
     const gen = sessionGenRef.current;
     const startEpoch = hrEpochRef.current;
     const seq = ++reconnectSeqRef.current;
-    const expectedCsrf = api.getActiveProof?.()?.csrfToken ?? null;
+    const bound = resolveUiRequestOptions(gen);
+    if (!bound) return false;
     setReconnecting(true);
     try {
       const meRes = await api.me();
       if (!isCurrent(gen, startEpoch) || seq !== reconnectSeqRef.current) return false;
       if (
-        !isSameActorTuple(meRes.actor, sessionActor) ||
-        (expectedCsrf && meRes.csrfToken !== expectedCsrf)
+        !isSameActorTuple(meRes.actor, bound.expectedActor) ||
+        meRes.csrfToken !== bound.csrfToken
       ) {
         clearHrState({ preservePendingWrite: false, markSessionEnded: true });
         await onScopeChanged(meRes);
@@ -809,6 +873,7 @@ export function useHr({
     sessionActor,
     isOnline,
     sessionGenRef,
+    resolveUiRequestOptions,
     api,
     isCurrent,
     clearHrState,
@@ -826,7 +891,8 @@ export function useHr({
     const gen = sessionGenRef.current;
     const startEpoch = hrEpochRef.current;
     const seq = ++reconnectSeqRef.current;
-    const expectedCsrf = api.getActiveProof?.()?.csrfToken ?? null;
+    const bound = resolveUiRequestOptions(gen);
+    if (!bound) return;
     const isSameDispatch = () => activeWriteRef.current?.dispatchId === pending.dispatchId;
     setReconnecting(true);
     try {
@@ -839,35 +905,35 @@ export function useHr({
         return;
       }
       if (
-        !isSameActorTuple(meRes.actor, sessionActor) ||
+        !isSameActorTuple(meRes.actor, bound.expectedActor) ||
         !isSameActorTuple(meRes.actor, pending.actorTuple) ||
         pending.generation !== gen ||
-        (expectedCsrf && meRes.csrfToken !== expectedCsrf)
+        meRes.csrfToken !== bound.csrfToken
       ) {
         clearHrState({ preservePendingWrite: false, markSessionEnded: true });
         await onScopeChanged(meRes);
         return;
       }
 
-      // Unlock HR epoch ONLY after current /me confirms identical principal & active session.
+      // Unlock HR epoch ONLY after current /me confirms identical principal & accepted session token.
       const nextEpoch = ++hrEpochRef.current;
       setConnectivityLocked(false);
 
       try {
         let record: HrReconciledRecord;
         if (pending.entityType === 'company') {
-          const comp = await hrClient.getCompany();
+          const comp = await hrClient.getCompany(bound);
           record = comp;
           if (isCurrent(gen, nextEpoch)) {
             setCompany(comp);
             onCompanyLoaded(comp);
           }
         } else if (pending.entityType === 'branch') {
-          record = await hrClient.getBranch(pending.id);
+          record = await hrClient.getBranch(pending.id, bound);
         } else if (pending.entityType === 'department') {
-          record = await hrClient.getDepartment(pending.id);
+          record = await hrClient.getDepartment(pending.id, bound);
         } else {
-          record = await hrClient.getEmployee(pending.id);
+          record = await hrClient.getEmployee(pending.id, bound);
         }
 
         if (

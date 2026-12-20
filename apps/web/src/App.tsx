@@ -26,7 +26,7 @@ import { PunchCard, PunchSubmission } from './components/PunchCard';
 import { OwnEmployeeProfile } from './hr/EmployeeProfile';
 import { Workspace } from './hr/Workspace';
 import { HrCompany } from './hr/types';
-import { useHr } from './hr/useHr';
+import { AcceptedUiSession, useHr } from './hr/useHr';
 import { IndexedDbOutbox, OutboxRecord, OutboxScope } from './outbox/indexedDbOutbox';
 import { AppShell, EmployeeSection, WorkspaceSection } from './ui/Shell';
 import {
@@ -174,7 +174,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const api: DawamApi = useMemo(() => injectedApi ?? new HttpDawamApi(''), [injectedApi]);
 
   const sessionGenRef = useRef<number>(0);
-  const activeCsrfRef = useRef<string | null>(null);
+  const acceptedSessionRef = useRef<AcceptedUiSession | null>(null);
   const legacyDataSeqRef = useRef<number>(0);
   const payrollSeqRef = useRef<number>(0);
   const reverifySeqRef = useRef<number>(0);
@@ -224,7 +224,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const clearUiMemoryState = useCallback(() => {
     legacyDataSeqRef.current += 1;
     payrollSeqRef.current += 1;
-    activeCsrfRef.current = null;
+    acceptedSessionRef.current = null;
     setSessionActor(null);
     setBootstrap(null);
     setEvents([]);
@@ -247,7 +247,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       payrollSeqRef.current += 1;
       reverifySeqRef.current += 1;
       if ((options.preserveCsrf ?? 'none') !== 'active') {
-        activeCsrfRef.current = null;
+        acceptedSessionRef.current = null;
       }
       api.advanceSessionGeneration?.({ preserveCsrf: options.preserveCsrf ?? 'none' });
       return sessionGenRef.current;
@@ -297,8 +297,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
 
   const buildBoundRequestOptions = useCallback(
     (actor: BootstrapActor, csrfOverride?: string | null): ProtectedRequestOptions => {
-      const apiGen = api.getSessionGeneration?.();
-      const csrf = csrfOverride ?? activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken;
+      const accepted = acceptedSessionRef.current;
+      const apiGen = accepted?.apiGen ?? api.getSessionGeneration?.();
+      const csrf = csrfOverride ?? accepted?.csrfToken;
       return {
         ...(apiGen !== undefined ? { generation: apiGen } : {}),
         expectedActor: normalizeActor(actor),
@@ -351,7 +352,13 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         }
       }
 
-      activeCsrfRef.current = authoritativeSession.csrfToken;
+      const adoptedApiGen = api.getSessionGeneration?.() ?? 0;
+      acceptedSessionRef.current = {
+        uiGen: switchedGen,
+        apiGen: adoptedApiGen,
+        actor: authoritativeSession.actor,
+        csrfToken: authoritativeSession.csrfToken,
+      };
       setSessionActor(authoritativeSession.actor);
       setAuthStatus('authenticated');
       const verifiedScope: OutboxScope = {
@@ -381,7 +388,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       const activeActor = actorOverride ? normalizeActor(actorOverride) : sessionActor;
       if (!activeActor) return;
 
-      const boundCsrf = csrfOverride ?? activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
+      const boundCsrf = csrfOverride ?? acceptedSessionRef.current?.csrfToken ?? null;
       const reqOpts = buildBoundRequestOptions(activeActor, boundCsrf);
       const isCurrentLoad = () => gen === sessionGenRef.current && seq === legacyDataSeqRef.current;
 
@@ -494,7 +501,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     const targetId = activeActor.role === 'employee' ? ownEmpId : payrollEmployeeId;
     if (!targetId) return;
 
-    const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
+    const startCsrf = acceptedSessionRef.current?.csrfToken ?? null;
     const isCurrentPayroll = () => gen === sessionGenRef.current && seq === payrollSeqRef.current;
 
     setLoadingData(true);
@@ -581,6 +588,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     authStatus,
     isOnline,
     sessionGenRef,
+    acceptedSessionRef,
     onAuthFailure: handleAuthFailure,
     onScopeChanged: handleHrScopeChanged,
     onCompanyLoaded: handleCompanyLoaded,
@@ -638,7 +646,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         (typeof navigator !== 'undefined' ? navigator.onLine : isOnline);
       if (!onlineNow) return;
 
-      const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
+      const startCsrf = acceptedSessionRef.current?.csrfToken ?? null;
       setSyncingOutbox(true);
       try {
         const meRes = await api.me();
@@ -735,7 +743,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         return;
       }
 
-      const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
+      const startCsrf = acceptedSessionRef.current?.csrfToken ?? null;
       const startEpoch = hr.getHrEpoch();
       try {
         const meRes = await api.me();
@@ -807,7 +815,12 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       const meRes = await api.me();
       if (gen !== sessionGenRef.current) return;
       const normalized = normalizeActor(meRes.actor);
-      activeCsrfRef.current = meRes.csrfToken;
+      acceptedSessionRef.current = {
+        uiGen: gen,
+        apiGen: api.getSessionGeneration?.() ?? 0,
+        actor: normalized,
+        csrfToken: meRes.csrfToken,
+      };
       setSessionActor(normalized);
       setAuthStatus('authenticated');
       const scope: OutboxScope = {
@@ -927,7 +940,12 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       if (gen !== sessionGenRef.current) return;
 
       const normalized = normalizeActor(res.actor);
-      activeCsrfRef.current = res.csrfToken;
+      acceptedSessionRef.current = {
+        uiGen: gen,
+        apiGen: api.getSessionGeneration?.() ?? 0,
+        actor: normalized,
+        csrfToken: res.csrfToken,
+      };
       setSessionActor(normalized);
       setAuthStatus('authenticated');
       notifyOtherTabs();
@@ -1046,7 +1064,6 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   }
 
   async function handleCompleteOfflineLogout() {
-    const gen = sessionGenRef.current;
     setAuthBusy(true);
     setOfflineLogoutError(null);
     if (!isOnline) {
@@ -1055,10 +1072,14 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       return;
     }
 
+    // Start a fresh generation before fetching /me so logout uses a freshly verified CSRF proof.
+    const gen = bumpSessionGeneration({ preserveCsrf: 'none' });
+
     try {
       // Verify current session and obtain fresh CSRF token before attempting revocation.
-      await api.me();
+      const meRes = await api.me();
       if (gen !== sessionGenRef.current) return;
+      api.adoptSession?.(meRes);
       await api.logout();
       if (gen !== sessionGenRef.current) return;
 
@@ -1127,7 +1148,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       return;
     }
 
-    const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
+    const startCsrf = acceptedSessionRef.current?.csrfToken ?? null;
     setSyncingOutbox(true);
     try {
       // Verify complete actor tuple + active session token before dispatching online queued event.
@@ -1208,7 +1229,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       return;
     }
 
-    const startCsrf = activeCsrfRef.current ?? api.getActiveProof?.()?.csrfToken ?? null;
+    const startCsrf = acceptedSessionRef.current?.csrfToken ?? null;
     setSyncingOutbox(true);
     setStatusNotice(null);
     try {

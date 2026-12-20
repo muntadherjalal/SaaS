@@ -62,6 +62,8 @@ export class HttpDawamApi implements DawamApi {
   private readonly fetchImpl: typeof fetch;
   /** Atomic proof tuple bound to one sessionGeneration and one verified actor. */
   private activeProof: SessionProofSnapshot | null = null;
+  /** Sticky flag per generation: once invalidated by mismatch/rotation/logout/auth-error, never repopulated by /me in the same generation. */
+  private proofInvalidatedInGeneration = false;
   private logoutCsrfToken: string | null = null;
   private sessionGeneration = 0;
 
@@ -103,9 +105,10 @@ export class HttpDawamApi implements DawamApi {
     if (mode === 'logout') {
       this.logoutCsrfToken = this.activeProof?.csrfToken ?? null;
       this.activeProof = null;
+      this.proofInvalidatedInGeneration = true;
     } else if (mode === 'active') {
       this.logoutCsrfToken = null;
-      if (this.activeProof) {
+      if (this.activeProof && !this.proofInvalidatedInGeneration) {
         this.activeProof = {
           generation: this.sessionGeneration,
           actor: { ...this.activeProof.actor },
@@ -115,6 +118,7 @@ export class HttpDawamApi implements DawamApi {
     } else {
       this.activeProof = null;
       this.logoutCsrfToken = null;
+      this.proofInvalidatedInGeneration = false;
     }
     return this.sessionGeneration;
   }
@@ -132,6 +136,7 @@ export class HttpDawamApi implements DawamApi {
       actor: normalizedActor,
       csrfToken: session.csrfToken,
     };
+    this.proofInvalidatedInGeneration = false;
     this.logoutCsrfToken = null;
     return true;
   }
@@ -152,7 +157,12 @@ export class HttpDawamApi implements DawamApi {
   private resolveBoundProof(options?: ProtectedRequestOptions): SessionProofSnapshot {
     const requestGen = options?.generation ?? this.sessionGeneration;
     const current = this.activeProof;
-    if (!current || requestGen !== this.sessionGeneration || current.generation !== this.sessionGeneration) {
+    if (
+      this.proofInvalidatedInGeneration ||
+      !current ||
+      requestGen !== this.sessionGeneration ||
+      current.generation !== this.sessionGeneration
+    ) {
       throw new ApiClientError('المصادقة وربط الجلسة مطلوبان قبل تنفيذ الطلب المحمي', {
         status: 401,
         code: 'AUTH_REQUIRED',
@@ -273,6 +283,7 @@ export class HttpDawamApi implements DawamApi {
         // Only invalidate activeProof if it still holds the same failed proof token (or unauthenticated).
         if (!boundProof || this.activeProof?.csrfToken === boundProof.csrfToken) {
           this.activeProof = null;
+          this.proofInvalidatedInGeneration = true;
         }
       }
       throw error;
@@ -317,6 +328,7 @@ export class HttpDawamApi implements DawamApi {
         actor: normalizedActor,
         csrfToken: res.csrfToken,
       };
+      this.proofInvalidatedInGeneration = false;
       this.logoutCsrfToken = null;
     }
     return { ...res, actor: normalizedActor };
@@ -324,12 +336,11 @@ export class HttpDawamApi implements DawamApi {
 
   /**
    * Verifies server session via /api/v1/auth/me.
-   * Atomic proof guard:
-   * - If no activeProof exists for this generation, binds the returned actor+CSRF atomically.
-   * - If activeProof exists for a DIFFERENT actor tuple, clears activeProof (never installs
-   *   another actor's proof into the current generation — caller must advance generation and adopt).
-   * - If activeProof exists for the SAME actor tuple with a DIFFERENT CSRF token (A-B-A rotation),
-   *   clears activeProof so stale in-flight flows cannot borrow the rotated session's proof.
+   * Sticky atomic proof guard:
+   * - If no activeProof exists AND this generation has not been invalidated, binds actor+CSRF atomically.
+   * - If activeProof exists for a DIFFERENT actor tuple or DIFFERENT CSRF token (A-B-A rotation),
+   *   clears activeProof and poisons this generation (proofInvalidatedInGeneration = true) so even
+   *   a second or subsequent /me response in the same generation can NEVER repopulate activeProof.
    */
   async me(): Promise<AuthSessionResponse> {
     const gen = this.sessionGeneration;
@@ -339,7 +350,7 @@ export class HttpDawamApi implements DawamApi {
       { generation: gen },
     );
     const normalizedActor = normalizeActor(res.actor);
-    if (gen === this.sessionGeneration) {
+    if (gen === this.sessionGeneration && !this.proofInvalidatedInGeneration) {
       if (this.activeProof === null) {
         this.activeProof = {
           generation: gen,
@@ -351,9 +362,11 @@ export class HttpDawamApi implements DawamApi {
         !isSameActorTuple(this.activeProof.actor, normalizedActor) ||
         this.activeProof.csrfToken !== res.csrfToken
       ) {
-        // Different actor OR A-B-A session rotation on server: invalidate current proof
-        // instead of mutating it in-place for concurrent callers in the same generation.
+        // Different actor OR A-B-A session rotation on server: permanently invalidate this
+        // generation's proof so neither this nor any later /me in the same generation can
+        // populate another actor's or rotated session's proof.
         this.activeProof = null;
+        this.proofInvalidatedInGeneration = true;
       }
     }
     return { ...res, actor: normalizedActor };
@@ -369,6 +382,7 @@ export class HttpDawamApi implements DawamApi {
     if (gen === this.sessionGeneration) {
       this.activeProof = null;
       this.logoutCsrfToken = null;
+      this.proofInvalidatedInGeneration = true;
     }
   }
 

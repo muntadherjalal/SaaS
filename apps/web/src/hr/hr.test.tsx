@@ -913,4 +913,171 @@ describe('V4-002b Core HR Client, Validation, and Screens', () => {
       expect(screen.getByRole('button', { name: m.hrSaveBtn })).not.toBeDisabled();
     });
   });
+
+  it('F01 (r2-A1): useHr binds every HR read and write to calling UI ProtectedRequestOptions and blocks dispatch after two B /me or rotated A /me responses', async () => {
+    const m = getMessages('ar');
+    const user = userEvent.setup();
+    const actorA = { id: 'admin', role: 'admin' as const, companyId: 'company-1' };
+    const actorB = { id: 'accountant', role: 'accountant' as const, companyId: 'company-1' };
+
+    let serverActor: typeof actorA | typeof actorB = actorA;
+    let serverCsrf = 'csrf-admin-A1';
+    const dispatchedHrHeaders: Array<{ url: string; csrf: string | null; ctx: string | null }> = [];
+
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      if (url === '/api/v1/auth/me') {
+        return new Response(JSON.stringify({ actor: serverActor, csrfToken: serverCsrf }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/v1/demo/bootstrap') {
+        return new Response(
+          JSON.stringify({
+            actor: serverActor,
+            branch: { id: 'branch-1', name: 'الفرع التجريبي الأول' },
+            employees: [{ id: 'employee-1', displayName: 'موظف ١', companyId: 'company-1', branchId: 'branch-1' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/api/v1/attendance') {
+        return new Response(JSON.stringify({ events: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.startsWith('/api/v1/payroll/preview')) {
+        return new Response(
+          JSON.stringify({
+            employeeId: 'employee-1',
+            month: '2026-12',
+            currency: 'IQD',
+            policy: 'monthly',
+            baseAmount: 900000,
+            adjustmentsAmount: 0,
+            totalAmount: 900000,
+            workedMinutes: 0,
+            warnings: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('/api/v1/hr/')) {
+        dispatchedHrHeaders.push({
+          url,
+          csrf: headers.get('X-Dawam-CSRF'),
+          ctx: headers.get('X-Dawam-HR-Context'),
+        });
+      }
+      if (url === '/api/v1/hr/company') {
+        return new Response(
+          JSON.stringify({
+            id: 'company-1',
+            displayName: 'شركة دوام ١',
+            preferredLocale: 'ar',
+            accent: 'blue',
+            version: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('/api/v1/hr/branches')) {
+        return new Response(
+          JSON.stringify({
+            items: [{ id: 'branch-1', name: 'الفرع الأول', version: 1 }],
+            total: 1,
+            page: 1,
+            pageSize: 25,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('/api/v1/hr/departments')) {
+        return new Response(
+          JSON.stringify({ items: [], total: 0, page: 1, pageSize: 25 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('/api/v1/hr/employees')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'employee-1',
+                displayName: 'موظف ١',
+                branchId: 'branch-1',
+                departmentId: null,
+                jobTitle: null,
+                version: 1,
+              },
+            ],
+            total: 1,
+            page: 1,
+            pageSize: 25,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    const { unmount } = render(<App injectedApi={api} injectedOutbox={freshOutbox('f01-hr-two-b')} />);
+    const nav = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+    await user.click(within(nav).getByRole('button', { name: m.navPeople }));
+    expect(await screen.findByText('موظف ١')).toBeInTheDocument();
+
+    // Every initial HR call carried A's accepted CSRF and canonical context
+    expect(dispatchedHrHeaders.length).toBeGreaterThan(0);
+    for (const h of dispatchedHrHeaders) {
+      expect(h.csrf).toBe('csrf-admin-A1');
+      expect(h.ctx).toBe('["admin","company-1","admin",null]');
+    }
+
+    // Two consecutive B /me responses arrive while UI still expects A (admin / csrf-admin-A1)
+    serverActor = actorB;
+    serverCsrf = 'csrf-accountant-B1';
+    await api.me();
+    await api.me();
+    expect(api.getActiveProof()).toBeNull();
+
+    const hrCountBeforeRefresh = dispatchedHrHeaders.length;
+    await user.click(screen.getByRole('button', { name: m.hrRefreshBtn }));
+
+    // Mismatched HR read was blocked before dispatch — NEVER sent with B's token/context!
+    expect(dispatchedHrHeaders.slice(hrCountBeforeRefresh).some((h) => h.csrf === 'csrf-accountant-B1')).toBe(
+      false,
+    );
+    unmount();
+
+    // Now test rotated A token (csrf-admin-A2) across two /me responses before HR write
+    serverActor = actorA;
+    serverCsrf = 'csrf-admin-A1';
+    dispatchedHrHeaders.length = 0;
+
+    const api2 = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    render(<App injectedApi={api2} injectedOutbox={freshOutbox('f01-hr-rotated-a')} />);
+    const nav2 = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+    await user.click(within(nav2).getByRole('button', { name: m.navOrganization }));
+    expect(await screen.findByText('الفرع الأول')).toBeInTheDocument();
+
+    // Server rotates A's token to csrf-admin-A2 and two /me responses occur
+    serverCsrf = 'csrf-admin-A2';
+    await api2.me();
+    await api2.me();
+    expect(api2.getActiveProof()).toBeNull();
+
+    // Attempt HR write (Create Branch) while UI still expects csrf-admin-A1:
+    // verifyBeforeWrite detects token rotation and reconciles — NO POST /branches is dispatched!
+    await user.type(screen.getByLabelText(m.orgBranchNameLabel), 'فرع لا يجب إرساله');
+    await user.click(screen.getByRole('button', { name: m.orgCreateBranchBtn }));
+
+    expect(await screen.findByText(m.hrScopeChangedNotice)).toBeInTheDocument();
+    const branchPosts = dispatchedHrHeaders.filter(
+      (h) => h.url === '/api/v1/hr/branches' && h.csrf === 'csrf-admin-A2',
+    );
+    expect(branchPosts).toHaveLength(0);
+  });
 });
