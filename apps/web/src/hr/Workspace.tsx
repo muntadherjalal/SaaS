@@ -6,6 +6,7 @@ import { AlertBanner, Card } from '../ui/primitives';
 import { CompanySettings } from './CompanySettings';
 import { Organization } from './Organization';
 import { People } from './People';
+import { HrBranch, HrCompany, HrDepartment, HrEmployee } from './types';
 import { HrController } from './useHr';
 
 export interface WorkspaceProps {
@@ -16,6 +17,11 @@ export interface WorkspaceProps {
   isOnline: boolean;
   onSelectSection: (section: WorkspaceSection) => void;
   legacyAttendancePanel: ReactNode;
+}
+
+function recordSummaryName(record: HrCompany | HrBranch | HrDepartment | HrEmployee): string {
+  if ('name' in record) return record.name;
+  return record.displayName;
 }
 
 export function Workspace({
@@ -29,13 +35,11 @@ export function Workspace({
 }: WorkspaceProps) {
   const locked = !isOnline || hr.connectivityLocked;
 
-  // Load real authorized summary totals on overview when online and unlocked.
+  // Fetch independently scoped, unfiltered overview totals whenever entering Overview online.
   useEffect(() => {
     if (section !== 'overview' || locked) return;
     if (!hr.company) void hr.loadCompany();
-    if (!hr.branches) void hr.loadBranches({ page: 1, pageSize: 25 });
-    if (!hr.departments) void hr.loadDepartments({ page: 1, pageSize: 25 });
-    if (!hr.employees) void hr.loadEmployees({ page: 1, pageSize: 25 });
+    void hr.loadOverviewTotals();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [section, locked]);
 
@@ -44,12 +48,13 @@ export function Workspace({
     if (ok) {
       void hr.loadCompany();
       if (section === 'overview') {
-        void hr.loadBranches({ page: 1, pageSize: 25 });
-        void hr.loadDepartments({ page: 1, pageSize: 25 });
-        void hr.loadEmployees({ page: 1, pageSize: 25 });
+        void hr.loadOverviewTotals();
       }
     }
   }
+
+  const pending = hr.pendingWrite;
+  const showPendingBanner = pending !== null && pending.status !== 'in_flight';
 
   return (
     <>
@@ -72,6 +77,78 @@ export function Workspace({
         </AlertBanner>
       )}
 
+      {hr.sessionEndedWriteNotice && (
+        <AlertBanner
+          variant="warn"
+          title={messages.hrUnknownOutcomeTitle}
+          action={
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => hr.clearPendingWrite()}
+            >
+              {messages.hrCloseBtn}
+            </button>
+          }
+        >
+          {messages.hrOutcomeSessionEndedBody}
+        </AlertBanner>
+      )}
+
+      {showPendingBanner && pending && (
+        <AlertBanner
+          variant="warn"
+          title={
+            pending.status === 'found'
+              ? messages.hrOutcomeFoundTitle
+              : messages.hrUnknownOutcomeTitle
+          }
+          action={
+            <div className="btn-row">
+              {pending.status === 'unknown' && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!isOnline || hr.reconnecting}
+                  onClick={() => void hr.verifyPendingWriteOutcome()}
+                >
+                  {messages.hrVerifyOutcomeBtn}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => hr.clearPendingWrite()}
+              >
+                {messages.hrStartFreshCreateBtn}
+              </button>
+            </div>
+          }
+        >
+          {pending.status === 'unknown' && (
+            <>
+              {messages.hrUnknownOutcomeBody}{' '}
+              <span className="mono">({pending.id})</span>
+            </>
+          )}
+          {pending.status === 'found' && pending.foundRecord && (
+            <>
+              {messages.hrOutcomeFoundBody}{' '}
+              <strong>{recordSummaryName(pending.foundRecord)}</strong>{' '}
+              <span className="mono">
+                ({pending.foundRecord.id} · v{pending.foundRecord.version})
+              </span>
+            </>
+          )}
+          {pending.status === 'not_found' && (
+            <>
+              {messages.hrOutcomeNotFoundBody}{' '}
+              <span className="mono">({pending.id})</span>
+            </>
+          )}
+        </AlertBanner>
+      )}
+
       {section === 'overview' && (
         <>
           <Card title={messages.overviewTitle} fullWidth>
@@ -89,19 +166,25 @@ export function Workspace({
               <div className="metric-box">
                 <span className="label">{messages.overviewPeopleMetric}</span>
                 <span className="value">
-                  {locked || hr.employees == null ? '—' : hr.employees.total}
+                  {locked || hr.overviewTotals.employeesTotal === null
+                    ? '—'
+                    : hr.overviewTotals.employeesTotal}
                 </span>
               </div>
               <div className="metric-box">
                 <span className="label">{messages.overviewBranchesMetric}</span>
                 <span className="value">
-                  {locked || hr.branches == null ? '—' : hr.branches.total}
+                  {locked || hr.overviewTotals.branchesTotal === null
+                    ? '—'
+                    : hr.overviewTotals.branchesTotal}
                 </span>
               </div>
               <div className="metric-box">
                 <span className="label">{messages.overviewDepartmentsMetric}</span>
                 <span className="value">
-                  {locked || hr.departments == null ? '—' : hr.departments.total}
+                  {locked || hr.overviewTotals.departmentsTotal === null
+                    ? '—'
+                    : hr.overviewTotals.departmentsTotal}
                 </span>
               </div>
             </div>

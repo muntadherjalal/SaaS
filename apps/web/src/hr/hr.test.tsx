@@ -450,4 +450,295 @@ describe('V4-002b Core HR Client, Validation, and Screens', () => {
     expect(screen.queryByText('موظف مسرب بعد الخروج')).not.toBeInTheDocument();
     expect(screen.getByRole('heading', { name: m.loginTitle })).toBeInTheDocument();
   });
+
+  // --- V4-003 Remediation Reproduction & Regression Tests (F02, F04, F05) ---
+
+  it('F02: preserves submitted create ID when going offline BEFORE request settlement and handles late success without unlocking', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+    const m = getMessages('ar');
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f02-offline-before-settle')} />);
+    const nav = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+    await user.click(within(nav).getByRole('button', { name: m.navOrganization }));
+    expect(await screen.findByText('الفرع التجريبي الأول')).toBeInTheDocument();
+
+    let dispatchedId = '';
+    let resolveInFlightCreate!: (v: unknown) => void;
+    const originalRequestHr = api.requestHr.bind(api);
+    const spy = vi.spyOn(api, 'requestHr').mockImplementation((path, init) => {
+      if (path === '/api/v1/hr/branches' && init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body)) as { id: string; name: string };
+        dispatchedId = parsed.id;
+        // Server commits record, but response is delayed
+        api.seedServerOrgRecordForTest('branch', {
+          id: parsed.id,
+          name: parsed.name,
+          version: 1,
+        });
+        return new Promise((resolve) => {
+          resolveInFlightCreate = resolve;
+        }) as ReturnType<typeof originalRequestHr>;
+      }
+      return originalRequestHr(path, init);
+    });
+
+    await user.type(screen.getByLabelText(m.orgBranchNameLabel), 'فرع أربيل');
+    await user.click(screen.getByRole('button', { name: m.orgCreateBranchBtn }));
+
+    await waitFor(() => {
+      expect(dispatchedId).toBeTruthy();
+      expect(resolveInFlightCreate).toBeDefined();
+    });
+
+    // Go offline BEFORE the POST settles -> epoch changes, ID MUST STILL be preserved!
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    expect(await screen.findByText(m.hrUnknownOutcomeTitle)).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(dispatchedId))).toBeInTheDocument();
+    expect(localStorage.length).toBe(0);
+
+    // Late success resolves while offline -> must remain locked/uncertain until explicit /me + read
+    await act(async () => {
+      resolveInFlightCreate({ id: dispatchedId, name: 'فرع أربيل', version: 1 });
+    });
+    expect(screen.getByText(m.hrUnknownOutcomeTitle)).toBeInTheDocument();
+
+    // Reconnect and verify via /me + GET /branches/:id
+    spy.mockRestore();
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+
+    await user.click(screen.getByRole('button', { name: m.hrVerifyOutcomeBtn }));
+    expect(await screen.findByText(m.hrOutcomeFoundTitle)).toBeInTheDocument();
+    expect(screen.getAllByText('فرع أربيل').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('F02: preserves uncertain update outcome on network loss and clears safely on logout', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+    const m = getMessages('ar');
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f02-uncertain-update')} />);
+    const nav = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+    await user.click(within(nav).getByRole('button', { name: m.navCompany }));
+    const nameInput = await screen.findByLabelText(m.companyDisplayNameLabel);
+
+    const originalRequestHr = api.requestHr.bind(api);
+    const spy = vi.spyOn(api, 'requestHr').mockImplementation(async (path, init) => {
+      if (path === '/api/v1/hr/company/update' && init?.method === 'POST') {
+        throw new ApiClientError('Response body truncated', {
+          status: 0,
+          code: 'NETWORK_ERROR',
+          isNetworkError: true,
+        });
+      }
+      return originalRequestHr(path, init);
+    });
+
+    await user.clear(nameInput);
+    await user.type(nameInput, 'شركة معدلة غير مؤكدة');
+    await user.click(screen.getByRole('button', { name: m.hrSaveBtn }));
+
+    // Uncertain update outcome must be surfaced and HR locked
+    expect(await screen.findByText(m.hrUnknownOutcomeTitle)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: m.hrVerifyOutcomeBtn })).toBeInTheDocument();
+    expect(localStorage.length).toBe(0);
+
+    // Verify outcome via /me + GET /company
+    spy.mockRestore();
+    await user.click(screen.getByRole('button', { name: m.hrVerifyOutcomeBtn }));
+    expect(await screen.findByText(m.hrOutcomeFoundTitle)).toBeInTheDocument();
+
+    // Logout clears pending write state cleanly
+    await user.click(screen.getByRole('button', { name: m.logoutAction }));
+    await screen.findByRole('heading', { name: m.loginTitle });
+    expect(screen.queryByText(m.hrOutcomeFoundTitle)).not.toBeInTheDocument();
+  });
+
+  it('F04: keeps Overview totals unfiltered after navigating from filtered People and Organization views', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+    const m = getMessages('ar');
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f04-overview-totals')} />);
+    const nav = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+
+    // Confirm initial unfiltered Overview counts: 2 employees, 1 branch, 2 departments
+    await waitFor(() => {
+      const metrics = screen
+        .getByRole('heading', { name: m.overviewTitle })
+        .closest('section')!
+        .querySelector('.metrics-grid') as HTMLElement;
+      expect(within(metrics).getByText(m.overviewPeopleMetric).nextElementSibling).toHaveTextContent('2');
+      expect(within(metrics).getByText(m.overviewBranchesMetric).nextElementSibling).toHaveTextContent('1');
+      expect(within(metrics).getByText(m.overviewDepartmentsMetric).nextElementSibling).toHaveTextContent('2');
+    });
+
+    // Navigate to People and apply a search filter that matches only 1 employee
+    await user.click(within(nav).getByRole('button', { name: m.navPeople }));
+    expect(await screen.findByText('موظف تجريبي ١ (اصطناعي)')).toBeInTheDocument();
+    await user.type(screen.getByLabelText(m.hrSearchBtn), 'employee-1');
+    await user.click(screen.getByRole('button', { name: m.hrSearchBtn }));
+    await waitFor(() => {
+      expect(screen.queryByText('موظف تجريبي ٢ (اصطناعي)')).not.toBeInTheDocument();
+    });
+
+    // Navigate to Organization -> Departments and filter to 1 department
+    await user.click(within(nav).getByRole('button', { name: m.navOrganization }));
+    await user.click(screen.getByRole('tab', { name: m.orgDepartmentsTab }));
+    expect(await screen.findByText('العمليات')).toBeInTheDocument();
+    await user.type(screen.getByLabelText(m.hrSearchBtn), 'المالية');
+    await user.click(screen.getByRole('button', { name: m.hrSearchBtn }));
+    await waitFor(() => {
+      expect(screen.queryByText('العمليات')).not.toBeInTheDocument();
+    });
+
+    // Return to Overview -> totals MUST STILL be the unfiltered company totals (2 employees, 1 branch, 2 departments), NOT 1!
+    await user.click(within(nav).getByRole('button', { name: m.navOverview }));
+    await waitFor(() => {
+      const metrics = screen
+        .getByRole('heading', { name: m.overviewTitle })
+        .closest('section')!
+        .querySelector('.metrics-grid') as HTMLElement;
+      expect(within(metrics).getByText(m.overviewPeopleMetric).nextElementSibling).toHaveTextContent('2');
+      expect(within(metrics).getByText(m.overviewBranchesMetric).nextElementSibling).toHaveTextContent('1');
+      expect(within(metrics).getByText(m.overviewDepartmentsMetric).nextElementSibling).toHaveTextContent('2');
+    });
+  });
+
+  it('F05: loads safe company defaults on startup for employee and kiosk, respects personal locale override, clears on logout, and reloads on reconnect', async () => {
+    const user = userEvent.setup();
+
+    // Employee startup loads company defaults immediately without clicking Profile tab
+    const empApi = new FixtureDawamApi('employee-1');
+    empApi.setCompanyDefaultsForTest('company-1', {
+      displayName: 'Al-Noor Synthetic Group',
+      preferredLocale: 'en',
+      accent: 'purple',
+    });
+
+    const { unmount: unmountEmp } = render(
+      <App injectedApi={empApi} injectedOutbox={freshOutbox('f05-emp-defaults')} />,
+    );
+
+    expect(await screen.findByRole('heading', { name: /Al-Noor Synthetic Group/ })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(document.documentElement.dataset.accent).toBe('purple');
+      expect(document.documentElement.lang).toBe('en');
+      expect(document.documentElement.dir).toBe('ltr');
+    });
+
+    // Personal locale override takes precedence over company preferredLocale
+    const localeSelect = screen.getByLabelText(getMessages('en').localeLabel);
+    await user.selectOptions(localeSelect, 'ar');
+    expect(document.documentElement.lang).toBe('ar');
+    expect(document.documentElement.dir).toBe('rtl');
+
+    // Offline clears company defaults; explicit reconnect /me reloads them
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    await waitFor(() => {
+      expect(document.documentElement.dataset.accent).toBe('blue');
+      expect(screen.queryByRole('heading', { name: /Al-Noor Synthetic Group/ })).not.toBeInTheDocument();
+    });
+
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    await user.click(screen.getByRole('button', { name: getMessages('ar').hrReconnectVerifyBtn }));
+    expect(await screen.findByRole('heading', { name: /Al-Noor Synthetic Group/ })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(document.documentElement.dataset.accent).toBe('purple');
+      // Personal Arabic override still preserved
+      expect(document.documentElement.lang).toBe('ar');
+    });
+
+    // Logout clears company defaults
+    await user.click(screen.getByRole('button', { name: getMessages('ar').logoutAction }));
+    await screen.findByRole('heading', { name: getMessages('ar').loginTitle });
+    expect(document.documentElement.dataset.accent).toBe('blue');
+    expect(screen.queryByText(/Al-Noor Synthetic Group/)).not.toBeInTheDocument();
+    unmountEmp();
+    localStorage.clear();
+
+    // Kiosk startup also loads safe company defaults immediately
+    const kioskApi = new FixtureDawamApi('kiosk');
+    kioskApi.setCompanyDefaultsForTest('company-1', {
+      displayName: 'Kiosk Branch Co',
+      preferredLocale: 'en',
+      accent: 'teal',
+    });
+
+    render(<App injectedApi={kioskApi} injectedOutbox={freshOutbox('f05-kiosk-defaults')} />);
+    expect(await screen.findByRole('heading', { name: /Kiosk Branch Co/ })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(document.documentElement.dataset.accent).toBe('teal');
+      expect(document.documentElement.lang).toBe('en');
+    });
+  });
+
+  it('F02 & F05: clears uncertain write on scope change and loads company defaults for admin and accountant', async () => {
+    const user = userEvent.setup();
+
+    // Accountant loads company defaults (en + amber) on startup
+    const accApi = new FixtureDawamApi('accountant');
+    accApi.setCompanyDefaultsForTest('company-1', {
+      displayName: 'Accountant Co',
+      preferredLocale: 'en',
+      accent: 'amber',
+    });
+    const { unmount } = render(
+      <App injectedApi={accApi} injectedOutbox={freshOutbox('f05-accountant-defaults')} />,
+    );
+    expect(await screen.findByRole('heading', { name: /Accountant Co/ })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(document.documentElement.dataset.accent).toBe('amber');
+      expect(document.documentElement.lang).toBe('en');
+    });
+    unmount();
+
+    // Admin scope change during uncertain create clears pending ID and shows session-ended notice
+    const adminApi = new FixtureDawamApi('admin');
+    const m = getMessages('ar');
+    render(<App injectedApi={adminApi} injectedOutbox={freshOutbox('f02-scope-change')} />);
+    const nav = await screen.findByRole('navigation', { name: m.navWorkspaceLabel });
+    await user.click(within(nav).getByRole('button', { name: m.navOrganization }));
+    expect(await screen.findByText('الفرع التجريبي الأول')).toBeInTheDocument();
+
+    const originalRequestHr = adminApi.requestHr.bind(adminApi);
+    let droppedId = '';
+    const spy = vi.spyOn(adminApi, 'requestHr').mockImplementation(async (path, init) => {
+      if (path === '/api/v1/hr/branches' && init?.method === 'POST') {
+        droppedId = (JSON.parse(String(init.body)) as { id: string }).id;
+        throw new ApiClientError('Network dropped', {
+          status: 0,
+          code: 'NETWORK_ERROR',
+          isNetworkError: true,
+        });
+      }
+      return originalRequestHr(path, init);
+    });
+
+    await user.type(screen.getByLabelText(m.orgBranchNameLabel), 'فرع كربلاء');
+    await user.click(screen.getByRole('button', { name: m.orgCreateBranchBtn }));
+    expect(await screen.findByText(m.hrUnknownOutcomeTitle)).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(droppedId))).toBeInTheDocument();
+
+    // Server session changes to accountant before verification -> pending ID must be cleared cleanly!
+    spy.mockRestore();
+    adminApi.switchServerActorForTest({ id: 'accountant', role: 'accountant', companyId: 'company-1' });
+    await user.click(screen.getByRole('button', { name: m.hrVerifyOutcomeBtn }));
+
+    expect(await screen.findByText(/الجلسة الموثقة: accountant/)).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(droppedId))).not.toBeInTheDocument();
+  });
 });

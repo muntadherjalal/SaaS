@@ -326,39 +326,40 @@ describe('Dawam V2-002 App', () => {
   });
 
   it('sends X-Dawam-CSRF on online logout, keeps lock on 403 CSRF_INVALID, and persists offline logout lock across reloads', async () => {
-    const fetchMock = vi
-      .fn()
-      // 1. Initial /me
-      .mockResolvedValueOnce(
-        new Response(
+    let logoutAttempts = 0;
+    let meCalls = 0;
+    let currentCsrf = 'csrf-emp1-a';
+    const logoutCalls: Array<[string, RequestInit]> = [];
+
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init: RequestInit = {}) => {
+      if (url === '/api/v1/auth/me') {
+        meCalls += 1;
+        return new Response(
           JSON.stringify({
             actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
-            csrfToken: 'csrf-emp1-a',
+            csrfToken: currentCsrf,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-      )
-      // 2. bootstrap
-      .mockResolvedValueOnce(
-        new Response(
+        );
+      }
+      if (url === '/api/v1/demo/bootstrap') {
+        return new Response(
           JSON.stringify({
             actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
             branch: { id: 'branch-1', name: 'الفرع التجريبي الأول' },
             employees: [{ id: 'employee-1', displayName: 'موظف ١', companyId: 'company-1', branchId: 'branch-1' }],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-      )
-      // 3. listAttendance
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ events: [] }), {
+        );
+      }
+      if (url === '/api/v1/attendance') {
+        return new Response(JSON.stringify({ events: [] }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
-        }),
-      )
-      // 4. payrollPreview
-      .mockResolvedValueOnce(
-        new Response(
+        });
+      }
+      if (url.startsWith('/api/v1/payroll/preview')) {
+        return new Response(
           JSON.stringify({
             employeeId: 'employee-1',
             month: '2026-12',
@@ -371,27 +372,35 @@ describe('Dawam V2-002 App', () => {
             warnings: [],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-      )
-      // 5. First logout attempt returns 403 CSRF_INVALID -> must NOT unlock!
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({ error: { code: 'CSRF_INVALID', message: 'Invalid CSRF' } }),
-          { status: 403, headers: { 'Content-Type': 'application/json' } },
-        ),
-      )
-      // 6. On completion after reload: /me refreshes CSRF
-      .mockResolvedValueOnce(
-        new Response(
+        );
+      }
+      if (url === '/api/v1/hr/company') {
+        return new Response(
           JSON.stringify({
-            actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
-            csrfToken: 'csrf-emp1-fresh',
+            id: 'company-1',
+            displayName: 'شركة دوام التجريبية ١',
+            preferredLocale: 'ar',
+            accent: 'blue',
+            version: 1,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-      )
-      // 7. Completion /logout succeeds with 204
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+        );
+      }
+      if (url === '/api/v1/auth/logout') {
+        logoutAttempts += 1;
+        logoutCalls.push([url, init]);
+        if (logoutAttempts === 1) {
+          // First logout attempt returns 403 CSRF_INVALID -> must NOT unlock!
+          currentCsrf = 'csrf-emp1-fresh';
+          return new Response(
+            JSON.stringify({ error: { code: 'CSRF_INVALID', message: 'Invalid CSRF' } }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 404 });
+    });
 
     const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
     const user = userEvent.setup();
@@ -402,9 +411,9 @@ describe('Dawam V2-002 App', () => {
     await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
 
     // Verify X-Dawam-CSRF was sent on the logout request
-    const [logoutUrl, logoutInit] = fetchMock.mock.calls[4] as [string, RequestInit];
-    expect(logoutUrl).toBe('/api/v1/auth/logout');
-    expect(new Headers(logoutInit.headers).get('X-Dawam-CSRF')).toBe('csrf-emp1-a');
+    expect(logoutCalls).toHaveLength(1);
+    expect(logoutCalls[0][0]).toBe('/api/v1/auth/logout');
+    expect(new Headers(logoutCalls[0][1].headers).get('X-Dawam-CSRF')).toBe('csrf-emp1-a');
 
     // 403 CSRF_INVALID must keep UI locked and preserve non-sensitive pending logout marker
     expect(
@@ -414,6 +423,8 @@ describe('Dawam V2-002 App', () => {
     // Only the non-sensitive pending logout marker is stored; no tokens or credentials
     expect(localStorage.length).toBe(1);
 
+    const meCallsBeforeReload = meCalls;
+
     // Simulate page reload by unmounting and rendering a fresh App instance
     unmount();
     render(<App injectedApi={api} injectedOutbox={freshOutbox('logout-csrf-persist-reload')} />);
@@ -422,16 +433,17 @@ describe('Dawam V2-002 App', () => {
       await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
     ).toBeInTheDocument();
     // /me was NOT called on reload while lock marker is active
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(meCalls).toBe(meCallsBeforeReload);
 
     // Complete logout online: calls /me for fresh CSRF, then /logout with fresh CSRF
     await user.click(screen.getByRole('button', { name: /إكمال تسجيل الخروج/ }));
     expect(await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
     expect(localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY)).toBeNull();
+    expect(meCalls).toBe(meCallsBeforeReload + 1);
 
-    const [completeLogoutUrl, completeLogoutInit] = fetchMock.mock.calls[6] as [string, RequestInit];
-    expect(completeLogoutUrl).toBe('/api/v1/auth/logout');
-    expect(new Headers(completeLogoutInit.headers).get('X-Dawam-CSRF')).toBe('csrf-emp1-fresh');
+    expect(logoutCalls).toHaveLength(2);
+    expect(logoutCalls[1][0]).toBe('/api/v1/auth/logout');
+    expect(new Headers(logoutCalls[1][1].headers).get('X-Dawam-CSRF')).toBe('csrf-emp1-fresh');
   });
 
   it('ignores delayed bootstrap responses from a prior session after logout', async () => {
@@ -520,5 +532,265 @@ describe('Dawam V2-002 App', () => {
     expect(meSpy).not.toHaveBeenCalled();
 
     getItemSpy.mockRestore();
+  });
+
+  // --- V4-003 Remediation Reproduction & Regression Tests (F01, F03) ---
+
+  it('F01: discards delayed legacy attendance/payroll responses when another tab switches session without broadcast', async () => {
+    const api = new FixtureDawamApi('employee-1');
+    let resolveDelayedAttendance!: (value: Awaited<ReturnType<DawamApi['listAttendance']>>) => void;
+
+    vi.spyOn(api, 'listAttendance').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedAttendance = resolve;
+        }),
+    );
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f01-delayed-legacy')} />);
+
+    await waitFor(() => {
+      expect(resolveDelayedAttendance).toBeDefined();
+    });
+
+    // Simulate another tab signing in as employee-2 on the shared cookie (no BroadcastChannel)
+    api.switchServerActorForTest({
+      id: 'employee-2',
+      role: 'employee',
+      companyId: 'company-1',
+      employeeId: 'employee-2',
+    });
+
+    // Delayed response carries foreign employee-2 event while tab still thinks it is employee-1
+    await act(async () => {
+      resolveDelayedAttendance({
+        events: [
+          {
+            id: 'evt-cross-tab-leak',
+            clientEventId: 'leaked-cross-tab-cid',
+            employeeId: 'employee-2',
+            kind: 'IN',
+            occurredAt: '2026-12-20T09:00:00.000Z',
+            source: 'PHONE',
+            verification: 'DEMO_QR',
+            status: 'ACCEPTED',
+            receivedAt: '2026-12-20T09:00:02.000Z',
+          },
+        ],
+      });
+    });
+
+    // Must detect authority mismatch, discard stale result, and never render leaked cid
+    expect(await screen.findByText(/الجلسة الموثقة: employee-2/)).toBeInTheDocument();
+    expect(screen.queryByText('leaked-cross-tab-cid')).not.toBeInTheDocument();
+  });
+
+  it('F01: guards standalone payroll refresh against cross-tab actor/role change and clears stale data', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f01-payroll-refresh')} />);
+    expect(await screen.findByRole('heading', { name: /معاينة الرواتب التجريبية/ })).toBeInTheDocument();
+
+    // Simulate another tab changing server session to kiosk (or employee-2) without broadcast
+    api.switchServerActorForTest({
+      id: 'employee-2',
+      role: 'employee',
+      companyId: 'company-1',
+      employeeId: 'employee-2',
+    });
+
+    const payrollSpy = vi.spyOn(api, 'payrollPreview');
+    await user.click(screen.getByRole('button', { name: /تحديث المعاينة/ }));
+
+    // Must detect session switch before/after payroll refresh and switch view to employee-2
+    expect(await screen.findByText(/الجلسة الموثقة: employee-2/)).toBeInTheDocument();
+    // Must not have published employee-1 payroll under employee-2's session
+    expect(payrollSpy).not.toHaveBeenCalledWith('employee-1', expect.anything());
+  });
+
+  it('F03: clears HR records and locks HR fail-closed on focus/visibility network error even while navigator.onLine is true', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f03-focus-network')} />);
+    const nav = await screen.findByRole('navigation', { name: /تنقل مساحة العمل/ });
+    await user.click(nav.querySelectorAll('button')[1]); // People
+    expect(await screen.findByText('موظف تجريبي ١ (اصطناعي)')).toBeInTheDocument();
+
+    // navigator.onLine stays true, but /me fails with network error on focus return
+    vi.spyOn(api, 'me').mockRejectedValueOnce(
+      new ApiClientError('Connection refused', {
+        status: 0,
+        code: 'NETWORK_ERROR',
+        isNetworkError: true,
+      }),
+    );
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    expect(await screen.findByText(/بيانات الموارد البشرية مقفلة مؤقتاً/)).toBeInTheDocument();
+    expect(screen.queryByText('موظف تجريبي ١ (اصطناعي)')).not.toBeInTheDocument();
+
+    // Explicit reconnect /me verification unlocks and reloads
+    await user.click(screen.getByRole('button', { name: /التحقق من الجلسة وإعادة التفعيل/ }));
+    expect(await screen.findByText('موظف تجريبي ١ (اصطناعي)')).toBeInTheDocument();
+  });
+
+  it('F03: prevents delayed focus /me verification from unlocking HR across an offline transition', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f03-delayed-across-offline')} />);
+    const nav = await screen.findByRole('navigation', { name: /تنقل مساحة العمل/ });
+    await user.click(nav.querySelectorAll('button')[1]); // People
+    expect(await screen.findByText('موظف تجريبي ١ (اصطناعي)')).toBeInTheDocument();
+
+    // Start a delayed /me via focus while online
+    let resolveDelayedMe!: (v: Awaited<ReturnType<DawamApi['me']>>) => void;
+    vi.spyOn(api, 'me').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedMe = resolve;
+        }),
+    );
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => {
+      expect(resolveDelayedMe).toBeDefined();
+    });
+
+    // Transition offline while that /me is still in flight
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    expect(await screen.findByText(/بيانات الموارد البشرية مقفلة مؤقتاً/)).toBeInTheDocument();
+
+    // Come back online and resolve the OLD pre-offline /me -> must NOT unlock HR
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    await act(async () => {
+      resolveDelayedMe({
+        actor: { id: 'admin', role: 'admin', companyId: 'company-1' },
+        csrfToken: 'csrf-old',
+      });
+    });
+
+    expect(screen.getByText(/بيانات الموارد البشرية مقفلة مؤقتاً/)).toBeInTheDocument();
+    expect(screen.queryByText('موظف تجريبي ١ (اصطناعي)')).not.toBeInTheDocument();
+  });
+
+  it('F01: discards in-flight standalone payrollPreview result if server session changes mid-request without BroadcastChannel', async () => {
+    const origBC = globalThis.BroadcastChannel;
+    // Simulate absent BroadcastChannel
+    Object.defineProperty(globalThis, 'BroadcastChannel', { value: undefined, configurable: true });
+    try {
+      const api = new FixtureDawamApi('admin');
+      const user = userEvent.setup();
+
+      render(<App injectedApi={api} injectedOutbox={freshOutbox('f01-inflight-payroll')} />);
+      expect(await screen.findByRole('heading', { name: /معاينة الرواتب التجريبية/ })).toBeInTheDocument();
+
+      let resolveDelayedPayroll!: (v: Awaited<ReturnType<DawamApi['payrollPreview']>>) => void;
+      vi.spyOn(api, 'payrollPreview').mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDelayedPayroll = resolve;
+          }),
+      );
+
+      await user.click(screen.getByRole('button', { name: /تحديث المعاينة/ }));
+      await waitFor(() => {
+        expect(resolveDelayedPayroll).toBeDefined();
+      });
+
+      // Another tab signs in as employee-2 while payrollPreview is in flight
+      api.switchServerActorForTest({
+        id: 'employee-2',
+        role: 'employee',
+        companyId: 'company-1',
+        employeeId: 'employee-2',
+      });
+
+      await act(async () => {
+        resolveDelayedPayroll({
+          employeeId: 'employee-1',
+          month: '2026-12',
+          currency: 'IQD',
+          policy: 'monthly',
+          baseAmount: 777777,
+          adjustmentsAmount: 0,
+          totalAmount: 777777,
+          workedMinutes: 0,
+          warnings: ['STALE_PAYROLL_LEAK'],
+        });
+      });
+
+      expect(await screen.findByText(/الجلسة الموثقة: employee-2/)).toBeInTheDocument();
+      expect(screen.queryByText('STALE_PAYROLL_LEAK')).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', { value: origBC, configurable: true });
+    }
+  });
+
+  it('F03: locks HR on visibilitychange network error while online and prevents delayed reconnect /me from unlocking across offline transition', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('f03-visibility-reconnect')} />);
+    const nav = await screen.findByRole('navigation', { name: /تنقل مساحة العمل/ });
+    await user.click(nav.querySelectorAll('button')[1]); // People
+    expect(await screen.findByText('موظف تجريبي ١ (اصطناعي)')).toBeInTheDocument();
+
+    // Simulate visibilitychange returning to 'visible' while /me fails with network error
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    vi.spyOn(api, 'me').mockRejectedValueOnce(
+      new ApiClientError('Gateway timeout', { status: 0, code: 'NETWORK_ERROR', isNetworkError: true }),
+    );
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    expect(await screen.findByText(/بيانات الموارد البشرية مقفلة مؤقتاً/)).toBeInTheDocument();
+    expect(screen.queryByText('موظف تجريبي ١ (اصطناعي)')).not.toBeInTheDocument();
+
+    // Start explicit reconnect /me, then go offline before it resolves -> must NOT unlock!
+    let resolveDelayedReconnect!: (v: Awaited<ReturnType<DawamApi['me']>>) => void;
+    vi.spyOn(api, 'me').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedReconnect = resolve;
+        }),
+    );
+
+    await user.click(screen.getByRole('button', { name: /التحقق من الجلسة وإعادة التفعيل/ }));
+    await waitFor(() => {
+      expect(resolveDelayedReconnect).toBeDefined();
+    });
+
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+      resolveDelayedReconnect({
+        actor: { id: 'admin', role: 'admin', companyId: 'company-1' },
+        csrfToken: 'csrf-stale-reconnect',
+      });
+    });
+
+    // Must remain locked until a fresh post-offline /me succeeds
+    expect(screen.getByText(/بيانات الموارد البشرية مقفلة مؤقتاً/)).toBeInTheDocument();
+    expect(screen.queryByText('موظف تجريبي ١ (اصطناعي)')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /التحقق من الجلسة وإعادة التفعيل/ }));
+    expect(await screen.findByText('موظف تجريبي ١ (اصطناعي)')).toBeInTheDocument();
   });
 });

@@ -236,6 +236,23 @@ export class FixtureDawamApi implements DawamApi {
     }
   }
 
+  /** Test helper to customize company preferences on the mock server (e.g. F05 tests). */
+  setCompanyDefaultsForTest(
+    companyId: string,
+    patch: Partial<Pick<HrCompany, 'displayName' | 'preferredLocale' | 'accent' | 'version'>>,
+  ): void {
+    const store = this.hrStore[companyId];
+    if (store) {
+      store.company = { ...store.company, ...patch };
+    }
+  }
+
+  /** Test helper to simulate cross-tab cookie switch on the mock server without client broadcast. */
+  switchServerActorForTest(actor: BootstrapActor, csrfToken?: string): void {
+    this.currentActor = { ...actor };
+    this.currentCsrf = csrfToken ?? `fixture-csrf-switched-${actor.id}-${++this.seq}`;
+  }
+
   private requireActor(): BootstrapActor {
     if (!this.currentActor || !this.currentCsrf) {
       throw new ApiClientError('المصادقة مطلوبة', {

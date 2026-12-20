@@ -345,4 +345,37 @@ describe('HttpDawamApi (V2 Auth)', () => {
     expect(api.getCsrfToken()).toBeNull();
     expect(api.getVerifiedActor()).toBeNull();
   });
+
+  it('F02: classifies response-body stream interruption as NETWORK_ERROR with isNetworkError=true', async () => {
+    const interruptedResponse = {
+      ok: true,
+      status: 200,
+      text: vi.fn().mockRejectedValue(new TypeError('Body stream interrupted')),
+    } as unknown as Response;
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'admin', role: 'admin', companyId: 'company-1' },
+            csrfToken: 'csrf-stream-1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(interruptedResponse);
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+    await api.me();
+
+    await expect(
+      api.requestHr('/api/v1/hr/branches', { method: 'POST', body: '{}' }),
+    ).rejects.toMatchObject({
+      name: 'ApiClientError',
+      status: 0,
+      code: 'NETWORK_ERROR',
+      isNetworkError: true,
+    });
+  });
 });

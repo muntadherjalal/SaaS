@@ -4,7 +4,7 @@ import {
   isAuthFailureError,
   isSessionScopeChangedError,
 } from '../api/client';
-import { BootstrapActor, DawamApi, isSameActorTuple } from '../api/types';
+import { BootstrapActor, DawamApi, isSameActorTuple, normalizeActor } from '../api/types';
 import { createHrClient } from './client';
 import {
   DEFAULT_HR_PAGE_SIZE,
@@ -21,13 +21,24 @@ import {
   HrNamedUpdateInput,
 } from './types';
 
-export type PendingCreateEntity = 'branch' | 'department';
+export type PendingWriteEntity = 'company' | 'branch' | 'department' | 'employee';
+export type PendingWriteAction = 'create' | 'update';
 
-export interface PendingCreateRecovery {
-  entityType: PendingCreateEntity;
+export interface PendingWriteRecovery {
+  entityType: PendingWriteEntity;
+  action: PendingWriteAction;
   id: string;
-  status: 'unknown' | 'found' | 'not_found' | 'session_ended';
-  foundRecord?: HrBranch | HrDepartment;
+  previousVersion?: number;
+  actorTuple: BootstrapActor;
+  generation: number;
+  status: 'in_flight' | 'unknown' | 'found' | 'not_found';
+  foundRecord?: HrCompany | HrBranch | HrDepartment | HrEmployee;
+}
+
+export interface HrOverviewTotals {
+  branchesTotal: number | null;
+  departmentsTotal: number | null;
+  employeesTotal: number | null;
 }
 
 export interface HrActionResult<T> {
@@ -70,18 +81,24 @@ export interface HrController {
   ownProfileLoading: boolean;
   ownProfileError: ApiClientError | null;
 
+  overviewTotals: HrOverviewTotals;
+  overviewLoading: boolean;
+
   branchLookup: HrBranch[];
   departmentLookup: HrDepartment[];
 
   connectivityLocked: boolean;
   reconnecting: boolean;
-  pendingCreate: PendingCreateRecovery | null;
-  sessionEndedCreateNotice: boolean;
+  pendingWrite: PendingWriteRecovery | null;
+  sessionEndedWriteNotice: boolean;
 
-  clearHrState: (options?: { preservePendingCreate?: boolean; markSessionEnded?: boolean }) => void;
+  getHrEpoch: () => number;
+  lockConnectivity: () => void;
+  clearHrState: (options?: { preservePendingWrite?: boolean; markSessionEnded?: boolean }) => void;
   reconnectAndVerify: () => Promise<boolean>;
 
   loadCompany: () => Promise<HrCompany | null>;
+  loadOverviewTotals: () => Promise<void>;
   loadBranches: (query?: HrListQuery) => Promise<HrListResponse<HrBranch> | null>;
   loadDepartments: (query?: HrListQuery) => Promise<HrListResponse<HrDepartment> | null>;
   loadEmployees: (query?: HrEmployeeListQuery) => Promise<HrListResponse<HrEmployee> | null>;
@@ -96,9 +113,15 @@ export interface HrController {
   updateDepartment: (id: string, input: HrNamedUpdateInput) => Promise<HrActionResult<HrDepartment>>;
   updateEmployee: (id: string, input: HrEmployeeUpdateInput) => Promise<HrActionResult<HrEmployee>>;
 
-  verifyPendingCreateOutcome: () => Promise<void>;
-  clearPendingCreate: () => void;
+  verifyPendingWriteOutcome: () => Promise<void>;
+  clearPendingWrite: () => void;
 }
+
+const EMPTY_OVERVIEW_TOTALS: HrOverviewTotals = {
+  branchesTotal: null,
+  departmentsTotal: null,
+  employeesTotal: null,
+};
 
 function toApiError(err: unknown): ApiClientError {
   if (err instanceof ApiClientError) return err;
@@ -121,15 +144,20 @@ export function useHr({
   const hrClient = useMemo(() => createHrClient(api), [api]);
   const hrEpochRef = useRef<number>(0);
   const companySeqRef = useRef<number>(0);
+  const overviewSeqRef = useRef<number>(0);
   const branchesSeqRef = useRef<number>(0);
   const departmentsSeqRef = useRef<number>(0);
   const employeesSeqRef = useRef<number>(0);
   const ownProfileSeqRef = useRef<number>(0);
   const lookupsSeqRef = useRef<number>(0);
+  const reconnectSeqRef = useRef<number>(0);
 
   const [company, setCompany] = useState<HrCompany | null>(null);
   const [companyLoading, setCompanyLoading] = useState<boolean>(false);
   const [companyError, setCompanyError] = useState<ApiClientError | null>(null);
+
+  const [overviewTotals, setOverviewTotals] = useState<HrOverviewTotals>(EMPTY_OVERVIEW_TOTALS);
+  const [overviewLoading, setOverviewLoading] = useState<boolean>(false);
 
   const [branches, setBranches] = useState<HrListResponse<HrBranch> | null>(null);
   const [branchesLoading, setBranchesLoading] = useState<boolean>(false);
@@ -152,11 +180,11 @@ export function useHr({
 
   const [connectivityLocked, setConnectivityLocked] = useState<boolean>(false);
   const [reconnecting, setReconnecting] = useState<boolean>(false);
-  const [pendingCreate, setPendingCreate] = useState<PendingCreateRecovery | null>(null);
-  const [sessionEndedCreateNotice, setSessionEndedCreateNotice] = useState<boolean>(false);
+  const [pendingWrite, setPendingWrite] = useState<PendingWriteRecovery | null>(null);
+  const [sessionEndedWriteNotice, setSessionEndedWriteNotice] = useState<boolean>(false);
 
-  const pendingCreateRef = useRef<PendingCreateRecovery | null>(null);
-  pendingCreateRef.current = pendingCreate;
+  const pendingWriteRef = useRef<PendingWriteRecovery | null>(null);
+  pendingWriteRef.current = pendingWrite;
 
   const isCurrent = useCallback(
     (gen: number, epoch: number): boolean =>
@@ -164,12 +192,16 @@ export function useHr({
     [sessionGenRef],
   );
 
+  const getHrEpoch = useCallback(() => hrEpochRef.current, []);
+
   const clearHrState = useCallback(
-    (options?: { preservePendingCreate?: boolean; markSessionEnded?: boolean }) => {
+    (options?: { preservePendingWrite?: boolean; markSessionEnded?: boolean }) => {
       hrEpochRef.current += 1;
       setCompany(null);
       setCompanyLoading(false);
       setCompanyError(null);
+      setOverviewTotals(EMPTY_OVERVIEW_TOTALS);
+      setOverviewLoading(false);
       setBranches(null);
       setBranchesLoading(false);
       setBranchesError(null);
@@ -186,33 +218,48 @@ export function useHr({
       setDepartmentLookup([]);
       onCompanyLoaded(null);
 
-      if (!options?.preservePendingCreate) {
-        if (options?.markSessionEnded && pendingCreateRef.current) {
-          setSessionEndedCreateNotice(true);
+      if (options?.preservePendingWrite) {
+        // Any in-flight write becomes explicitly uncertain when connectivity drops before settlement.
+        setPendingWrite((prev) => {
+          if (!prev) return null;
+          if (prev.generation !== sessionGenRef.current) return null;
+          if (prev.status === 'in_flight') {
+            return { ...prev, status: 'unknown' };
+          }
+          return prev;
+        });
+      } else {
+        if (
+          options?.markSessionEnded &&
+          pendingWriteRef.current &&
+          (pendingWriteRef.current.status === 'in_flight' ||
+            pendingWriteRef.current.status === 'unknown')
+        ) {
+          setSessionEndedWriteNotice(true);
         }
-        setPendingCreate(null);
+        setPendingWrite(null);
       }
     },
-    [onCompanyLoaded],
+    [onCompanyLoaded, sessionGenRef],
   );
 
-  const lockOnNetworkLoss = useCallback(() => {
-    clearHrState({ preservePendingCreate: true });
+  const lockConnectivity = useCallback(() => {
+    clearHrState({ preservePendingWrite: true });
     setConnectivityLocked(true);
   }, [clearHrState]);
 
   // Clear protected HR records whenever browser goes offline or leaves authenticated state.
   useEffect(() => {
     if (authStatus !== 'authenticated' || !sessionActor) {
-      clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+      clearHrState({ preservePendingWrite: false, markSessionEnded: true });
       setConnectivityLocked(false);
       setReconnecting(false);
       return;
     }
     if (!isOnline) {
-      lockOnNetworkLoss();
+      lockConnectivity();
     }
-  }, [authStatus, sessionActor, isOnline, clearHrState, lockOnNetworkLoss]);
+  }, [authStatus, sessionActor, isOnline, clearHrState, lockConnectivity]);
 
   const handleHrError = useCallback(
     (err: unknown, gen: number, epoch: number): ApiClientError | null => {
@@ -220,30 +267,31 @@ export function useHr({
       const apiErr = toApiError(err);
 
       if (apiErr.isNetworkError) {
-        lockOnNetworkLoss();
+        lockConnectivity();
         return apiErr;
       }
       if (isSessionScopeChangedError(apiErr)) {
-        clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+        clearHrState({ preservePendingWrite: false, markSessionEnded: true });
         void onScopeChanged();
         return apiErr;
       }
       if (isAuthFailureError(apiErr)) {
-        clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+        clearHrState({ preservePendingWrite: false, markSessionEnded: true });
         onAuthFailure();
         return apiErr;
       }
       return apiErr;
     },
-    [isCurrent, lockOnNetworkLoss, clearHrState, onScopeChanged, onAuthFailure],
+    [isCurrent, lockConnectivity, clearHrState, onScopeChanged, onAuthFailure],
   );
 
   const canRunHrRequest = useCallback((): boolean => {
     if (authStatus !== 'authenticated' || !sessionActor) return false;
     if (!isOnline || connectivityLocked) return false;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+    if (typeof api.requestHr !== 'function') return false;
     return true;
-  }, [authStatus, sessionActor, isOnline, connectivityLocked]);
+  }, [authStatus, sessionActor, isOnline, connectivityLocked, api]);
 
   const verifyBeforeWrite = useCallback(
     async (gen: number, epoch: number): Promise<boolean> => {
@@ -252,7 +300,7 @@ export function useHr({
         const meRes = await api.me();
         if (!isCurrent(gen, epoch)) return false;
         if (!isSameActorTuple(meRes.actor, sessionActor)) {
-          clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+          clearHrState({ preservePendingWrite: false, markSessionEnded: true });
           await onScopeChanged(meRes.actor);
           return false;
         }
@@ -291,6 +339,37 @@ export function useHr({
       }
     }
   }, [canRunHrRequest, sessionGenRef, hrClient, isCurrent, onCompanyLoaded, handleHrError]);
+
+  /**
+   * Dedicated unfiltered overview totals query (independent of filtered People/Organization list state).
+   */
+  const loadOverviewTotals = useCallback(async (): Promise<void> => {
+    if (!canRunHrRequest()) return;
+    const gen = sessionGenRef.current;
+    const epoch = hrEpochRef.current;
+    const seq = ++overviewSeqRef.current;
+
+    setOverviewLoading(true);
+    try {
+      const [br, dep, emp] = await Promise.all([
+        hrClient.listBranches({ page: 1, pageSize: 1 }),
+        hrClient.listDepartments({ page: 1, pageSize: 1 }),
+        hrClient.listEmployees({ page: 1, pageSize: 1 }),
+      ]);
+      if (!isCurrent(gen, epoch) || seq !== overviewSeqRef.current) return;
+      setOverviewTotals({
+        branchesTotal: br.total,
+        departmentsTotal: dep.total,
+        employeesTotal: emp.total,
+      });
+    } catch (err) {
+      handleHrError(err, gen, epoch);
+    } finally {
+      if (isCurrent(gen, epoch) && seq === overviewSeqRef.current) {
+        setOverviewLoading(false);
+      }
+    }
+  }, [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError]);
 
   const loadBranches = useCallback(
     async (query?: HrListQuery): Promise<HrListResponse<HrBranch> | null> => {
@@ -456,151 +535,182 @@ export function useHr({
     [canRunHrRequest, sessionGenRef, hrClient, isCurrent, handleHrError],
   );
 
-  const updateCompany = useCallback(
-    async (input: HrCompanyUpdateInput): Promise<HrActionResult<HrCompany>> => {
-      if (!canRunHrRequest()) return { ok: false, aborted: true };
+  /**
+   * Shared write executor implementing F02:
+   * - Verifies current principal via /me before dispatch.
+   * - Preserves dispatched ID in scoped memory BEFORE dispatch (never persisted to storage).
+   * - Retains uncertainty on offline-before-settlement, network/body interruption, or late settlement
+   *   after epoch invalidation; clears safely on logout/auth/scope termination or definitive HTTP error.
+   */
+  const executeTrackedWrite = useCallback(
+    async <T extends HrCompany | HrBranch | HrDepartment | HrEmployee>(
+      meta: {
+        entityType: PendingWriteEntity;
+        action: PendingWriteAction;
+        id: string;
+        previousVersion?: number;
+      },
+      dispatch: () => Promise<T>,
+      onSuccess?: (result: T) => void,
+    ): Promise<HrActionResult<T>> => {
+      if (!canRunHrRequest() || !sessionActor) return { ok: false, aborted: true };
       const gen = sessionGenRef.current;
       const epoch = hrEpochRef.current;
       const verified = await verifyBeforeWrite(gen, epoch);
       if (!verified || !isCurrent(gen, epoch)) return { ok: false, aborted: true };
 
+      const tracked: PendingWriteRecovery = {
+        entityType: meta.entityType,
+        action: meta.action,
+        id: meta.id,
+        previousVersion: meta.previousVersion,
+        actorTuple: normalizeActor(sessionActor),
+        generation: gen,
+        status: 'in_flight',
+      };
+      // Record dispatched ID in scoped session memory BEFORE network dispatch.
+      setPendingWrite(tracked);
+      setSessionEndedWriteNotice(false);
+
       try {
-        const updated = await hrClient.updateCompany(input);
-        if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
-        setCompany(updated);
-        onCompanyLoaded(updated);
-        return { ok: true, data: updated };
+        const result = await dispatch();
+        if (gen !== sessionGenRef.current) {
+          // Session ended or switched while write was in flight; discard late result.
+          return { ok: false, aborted: true };
+        }
+        if (epoch !== hrEpochRef.current) {
+          // Connectivity dropped / epoch invalidated before settlement; keep HR locked and
+          // outcome uncertain until explicit /me + authorized read reconciliation.
+          setPendingWrite((prev) =>
+            prev && prev.generation === gen && prev.id === meta.id
+              ? { ...prev, status: 'unknown' }
+              : { ...tracked, status: 'unknown' },
+          );
+          return { ok: false, aborted: true, unknownOutcome: true };
+        }
+        setPendingWrite(null);
+        onSuccess?.(result);
+        return { ok: true, data: result };
       } catch (err) {
-        const handled = handleHrError(err, gen, epoch);
+        const apiErr = toApiError(err);
+        if (gen !== sessionGenRef.current) {
+          // Authority terminated while write was in flight; never restore pending ID.
+          return { ok: false, aborted: true };
+        }
+        if (epoch !== hrEpochRef.current) {
+          // Offline / connectivity lock happened before settlement.
+          if (isAuthFailureError(apiErr) || isSessionScopeChangedError(apiErr)) {
+            clearHrState({ preservePendingWrite: false, markSessionEnded: true });
+            if (isSessionScopeChangedError(apiErr)) {
+              void onScopeChanged();
+            } else {
+              onAuthFailure();
+            }
+            return { ok: false, error: apiErr, aborted: true };
+          }
+          setPendingWrite((prev) =>
+            prev && prev.generation === gen && prev.id === meta.id
+              ? { ...prev, status: 'unknown' }
+              : { ...tracked, status: 'unknown' },
+          );
+          return { ok: false, error: apiErr, unknownOutcome: true };
+        }
+
+        if (apiErr.isNetworkError) {
+          setPendingWrite({ ...tracked, status: 'unknown' });
+          lockConnectivity();
+          return { ok: false, error: apiErr, unknownOutcome: true };
+        }
+
+        // Auth/scope errors clear state & mark session ended; definitive 4xx/5xx clears pendingWrite.
+        if (isAuthFailureError(apiErr) || isSessionScopeChangedError(apiErr)) {
+          handleHrError(apiErr, gen, epoch);
+          return { ok: false, error: apiErr, aborted: true };
+        }
+
+        setPendingWrite(null);
+        const handled = handleHrError(apiErr, gen, epoch);
         if (!handled) return { ok: false, aborted: true };
-        return { ok: false, error: handled, unknownOutcome: handled.isNetworkError };
+        return { ok: false, error: handled };
       }
     },
-    [canRunHrRequest, sessionGenRef, verifyBeforeWrite, isCurrent, hrClient, onCompanyLoaded, handleHrError],
+    [
+      canRunHrRequest,
+      sessionActor,
+      sessionGenRef,
+      verifyBeforeWrite,
+      isCurrent,
+      clearHrState,
+      onScopeChanged,
+      onAuthFailure,
+      lockConnectivity,
+      handleHrError,
+    ],
+  );
+
+  const updateCompany = useCallback(
+    async (input: HrCompanyUpdateInput): Promise<HrActionResult<HrCompany>> => {
+      const companyId = company?.id ?? sessionActor?.companyId ?? 'company';
+      return executeTrackedWrite(
+        {
+          entityType: 'company',
+          action: 'update',
+          id: companyId,
+          previousVersion: input.version,
+        },
+        () => hrClient.updateCompany(input),
+        (updated) => {
+          setCompany(updated);
+          onCompanyLoaded(updated);
+        },
+      );
+    },
+    [company?.id, sessionActor?.companyId, executeTrackedWrite, hrClient, onCompanyLoaded],
   );
 
   const createBranch = useCallback(
-    async (input: HrNamedCreateInput): Promise<HrActionResult<HrBranch>> => {
-      if (!canRunHrRequest()) return { ok: false, aborted: true };
-      const gen = sessionGenRef.current;
-      const epoch = hrEpochRef.current;
-      const verified = await verifyBeforeWrite(gen, epoch);
-      if (!verified || !isCurrent(gen, epoch)) return { ok: false, aborted: true };
-
-      try {
-        const created = await hrClient.createBranch(input);
-        if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
-        setPendingCreate(null);
-        setSessionEndedCreateNotice(false);
-        return { ok: true, data: created };
-      } catch (err) {
-        if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
-        const apiErr = toApiError(err);
-        if (apiErr.isNetworkError) {
-          // Lost response: outcome is UNKNOWN; preserve submitted ID in session memory only.
-          setPendingCreate({ entityType: 'branch', id: input.id, status: 'unknown' });
-          lockOnNetworkLoss();
-          return { ok: false, error: apiErr, unknownOutcome: true };
-        }
-        const handled = handleHrError(apiErr, gen, epoch);
-        if (!handled) return { ok: false, aborted: true };
-        return { ok: false, error: handled };
-      }
-    },
-    [canRunHrRequest, sessionGenRef, verifyBeforeWrite, isCurrent, hrClient, lockOnNetworkLoss, handleHrError],
+    async (input: HrNamedCreateInput): Promise<HrActionResult<HrBranch>> =>
+      executeTrackedWrite(
+        { entityType: 'branch', action: 'create', id: input.id },
+        () => hrClient.createBranch(input),
+      ),
+    [executeTrackedWrite, hrClient],
   );
 
   const updateBranch = useCallback(
-    async (id: string, input: HrNamedUpdateInput): Promise<HrActionResult<HrBranch>> => {
-      if (!canRunHrRequest()) return { ok: false, aborted: true };
-      const gen = sessionGenRef.current;
-      const epoch = hrEpochRef.current;
-      const verified = await verifyBeforeWrite(gen, epoch);
-      if (!verified || !isCurrent(gen, epoch)) return { ok: false, aborted: true };
-
-      try {
-        const updated = await hrClient.updateBranch(id, input);
-        if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
-        return { ok: true, data: updated };
-      } catch (err) {
-        const handled = handleHrError(err, gen, epoch);
-        if (!handled) return { ok: false, aborted: true };
-        return { ok: false, error: handled, unknownOutcome: handled.isNetworkError };
-      }
-    },
-    [canRunHrRequest, sessionGenRef, verifyBeforeWrite, isCurrent, hrClient, handleHrError],
+    async (id: string, input: HrNamedUpdateInput): Promise<HrActionResult<HrBranch>> =>
+      executeTrackedWrite(
+        { entityType: 'branch', action: 'update', id, previousVersion: input.version },
+        () => hrClient.updateBranch(id, input),
+      ),
+    [executeTrackedWrite, hrClient],
   );
 
   const createDepartment = useCallback(
-    async (input: HrNamedCreateInput): Promise<HrActionResult<HrDepartment>> => {
-      if (!canRunHrRequest()) return { ok: false, aborted: true };
-      const gen = sessionGenRef.current;
-      const epoch = hrEpochRef.current;
-      const verified = await verifyBeforeWrite(gen, epoch);
-      if (!verified || !isCurrent(gen, epoch)) return { ok: false, aborted: true };
-
-      try {
-        const created = await hrClient.createDepartment(input);
-        if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
-        setPendingCreate(null);
-        setSessionEndedCreateNotice(false);
-        return { ok: true, data: created };
-      } catch (err) {
-        if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
-        const apiErr = toApiError(err);
-        if (apiErr.isNetworkError) {
-          setPendingCreate({ entityType: 'department', id: input.id, status: 'unknown' });
-          lockOnNetworkLoss();
-          return { ok: false, error: apiErr, unknownOutcome: true };
-        }
-        const handled = handleHrError(apiErr, gen, epoch);
-        if (!handled) return { ok: false, aborted: true };
-        return { ok: false, error: handled };
-      }
-    },
-    [canRunHrRequest, sessionGenRef, verifyBeforeWrite, isCurrent, hrClient, lockOnNetworkLoss, handleHrError],
+    async (input: HrNamedCreateInput): Promise<HrActionResult<HrDepartment>> =>
+      executeTrackedWrite(
+        { entityType: 'department', action: 'create', id: input.id },
+        () => hrClient.createDepartment(input),
+      ),
+    [executeTrackedWrite, hrClient],
   );
 
   const updateDepartment = useCallback(
-    async (id: string, input: HrNamedUpdateInput): Promise<HrActionResult<HrDepartment>> => {
-      if (!canRunHrRequest()) return { ok: false, aborted: true };
-      const gen = sessionGenRef.current;
-      const epoch = hrEpochRef.current;
-      const verified = await verifyBeforeWrite(gen, epoch);
-      if (!verified || !isCurrent(gen, epoch)) return { ok: false, aborted: true };
-
-      try {
-        const updated = await hrClient.updateDepartment(id, input);
-        if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
-        return { ok: true, data: updated };
-      } catch (err) {
-        const handled = handleHrError(err, gen, epoch);
-        if (!handled) return { ok: false, aborted: true };
-        return { ok: false, error: handled, unknownOutcome: handled.isNetworkError };
-      }
-    },
-    [canRunHrRequest, sessionGenRef, verifyBeforeWrite, isCurrent, hrClient, handleHrError],
+    async (id: string, input: HrNamedUpdateInput): Promise<HrActionResult<HrDepartment>> =>
+      executeTrackedWrite(
+        { entityType: 'department', action: 'update', id, previousVersion: input.version },
+        () => hrClient.updateDepartment(id, input),
+      ),
+    [executeTrackedWrite, hrClient],
   );
 
   const updateEmployee = useCallback(
-    async (id: string, input: HrEmployeeUpdateInput): Promise<HrActionResult<HrEmployee>> => {
-      if (!canRunHrRequest()) return { ok: false, aborted: true };
-      const gen = sessionGenRef.current;
-      const epoch = hrEpochRef.current;
-      const verified = await verifyBeforeWrite(gen, epoch);
-      if (!verified || !isCurrent(gen, epoch)) return { ok: false, aborted: true };
-
-      try {
-        const updated = await hrClient.updateEmployee(id, input);
-        if (!isCurrent(gen, epoch)) return { ok: false, aborted: true };
-        return { ok: true, data: updated };
-      } catch (err) {
-        const handled = handleHrError(err, gen, epoch);
-        if (!handled) return { ok: false, aborted: true };
-        return { ok: false, error: handled, unknownOutcome: handled.isNetworkError };
-      }
-    },
-    [canRunHrRequest, sessionGenRef, verifyBeforeWrite, isCurrent, hrClient, handleHrError],
+    async (id: string, input: HrEmployeeUpdateInput): Promise<HrActionResult<HrEmployee>> =>
+      executeTrackedWrite(
+        { entityType: 'employee', action: 'update', id, previousVersion: input.version },
+        () => hrClient.updateEmployee(id, input),
+      ),
+    [executeTrackedWrite, hrClient],
   );
 
   const reconnectAndVerify = useCallback(async (): Promise<boolean> => {
@@ -608,13 +718,16 @@ export function useHr({
     if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) return false;
 
     const gen = sessionGenRef.current;
-    const epoch = hrEpochRef.current;
+    const startEpoch = hrEpochRef.current;
+    const seq = ++reconnectSeqRef.current;
     setReconnecting(true);
     try {
       const meRes = await api.me();
-      if (!isCurrent(gen, epoch)) return false;
+      // Reject stale verification if session changed, another reconnect superseded it,
+      // or an offline transition bumped hrEpochRef while /me was in flight.
+      if (!isCurrent(gen, startEpoch) || seq !== reconnectSeqRef.current) return false;
       if (!isSameActorTuple(meRes.actor, sessionActor)) {
-        clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+        clearHrState({ preservePendingWrite: false, markSessionEnded: true });
         await onScopeChanged(meRes.actor);
         return false;
       }
@@ -622,55 +735,87 @@ export function useHr({
       setConnectivityLocked(false);
       return true;
     } catch (err) {
-      if (!isCurrent(gen, epoch)) return false;
+      if (!isCurrent(gen, startEpoch) || seq !== reconnectSeqRef.current) return false;
       const apiErr = toApiError(err);
       if (isAuthFailureError(apiErr)) {
-        clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+        clearHrState({ preservePendingWrite: false, markSessionEnded: true });
         onAuthFailure();
+      } else {
+        lockConnectivity();
       }
       return false;
     } finally {
-      if (gen === sessionGenRef.current) {
+      if (gen === sessionGenRef.current && seq === reconnectSeqRef.current) {
         setReconnecting(false);
       }
     }
-  }, [authStatus, sessionActor, isOnline, sessionGenRef, api, isCurrent, clearHrState, onScopeChanged, onAuthFailure]);
+  }, [
+    authStatus,
+    sessionActor,
+    isOnline,
+    sessionGenRef,
+    api,
+    isCurrent,
+    clearHrState,
+    onScopeChanged,
+    onAuthFailure,
+    lockConnectivity,
+  ]);
 
-  const verifyPendingCreateOutcome = useCallback(async () => {
-    const pending = pendingCreateRef.current;
+  const verifyPendingWriteOutcome = useCallback(async () => {
+    const pending = pendingWriteRef.current;
     if (!pending || authStatus !== 'authenticated' || !sessionActor) return;
     if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
 
     const gen = sessionGenRef.current;
+    const startEpoch = hrEpochRef.current;
+    const seq = ++reconnectSeqRef.current;
     setReconnecting(true);
     try {
       const meRes = await api.me();
-      if (gen !== sessionGenRef.current) return;
-      if (!isSameActorTuple(meRes.actor, sessionActor)) {
-        clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+      if (!isCurrent(gen, startEpoch) || seq !== reconnectSeqRef.current) return;
+      if (
+        !isSameActorTuple(meRes.actor, sessionActor) ||
+        !isSameActorTuple(meRes.actor, pending.actorTuple) ||
+        pending.generation !== gen
+      ) {
+        clearHrState({ preservePendingWrite: false, markSessionEnded: true });
         await onScopeChanged(meRes.actor);
         return;
       }
 
-      // Unlock HR epoch after /me passes for the same principal, then refetch exact ID.
+      // Unlock HR epoch ONLY after current /me confirms identical principal.
       const nextEpoch = ++hrEpochRef.current;
       setConnectivityLocked(false);
+
       try {
-        const record =
-          pending.entityType === 'branch'
-            ? await hrClient.getBranch(pending.id)
-            : await hrClient.getDepartment(pending.id);
-        if (!isCurrent(gen, nextEpoch)) return;
-        setPendingCreate({
+        let record: HrCompany | HrBranch | HrDepartment | HrEmployee;
+        if (pending.entityType === 'company') {
+          const comp = await hrClient.getCompany();
+          record = comp;
+          if (isCurrent(gen, nextEpoch)) {
+            setCompany(comp);
+            onCompanyLoaded(comp);
+          }
+        } else if (pending.entityType === 'branch') {
+          record = await hrClient.getBranch(pending.id);
+        } else if (pending.entityType === 'department') {
+          record = await hrClient.getDepartment(pending.id);
+        } else {
+          record = await hrClient.getEmployee(pending.id);
+        }
+
+        if (!isCurrent(gen, nextEpoch) || seq !== reconnectSeqRef.current) return;
+        setPendingWrite({
           ...pending,
           status: 'found',
           foundRecord: record,
         });
       } catch (fetchErr) {
-        if (!isCurrent(gen, nextEpoch)) return;
+        if (!isCurrent(gen, nextEpoch) || seq !== reconnectSeqRef.current) return;
         const apiErr = toApiError(fetchErr);
         if (apiErr.status === 404) {
-          setPendingCreate({
+          setPendingWrite({
             ...pending,
             status: 'not_found',
             foundRecord: undefined,
@@ -680,28 +825,46 @@ export function useHr({
         }
       }
     } catch (err) {
-      if (gen !== sessionGenRef.current) return;
+      if (!isCurrent(gen, startEpoch) || seq !== reconnectSeqRef.current) return;
       const apiErr = toApiError(err);
       if (isAuthFailureError(apiErr)) {
-        clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+        clearHrState({ preservePendingWrite: false, markSessionEnded: true });
         onAuthFailure();
+      } else {
+        lockConnectivity();
       }
     } finally {
-      if (gen === sessionGenRef.current) {
+      if (gen === sessionGenRef.current && seq === reconnectSeqRef.current) {
         setReconnecting(false);
       }
     }
-  }, [authStatus, sessionActor, isOnline, sessionGenRef, api, clearHrState, onScopeChanged, hrClient, isCurrent, handleHrError, onAuthFailure]);
+  }, [
+    authStatus,
+    sessionActor,
+    isOnline,
+    sessionGenRef,
+    api,
+    isCurrent,
+    clearHrState,
+    onScopeChanged,
+    hrClient,
+    onCompanyLoaded,
+    handleHrError,
+    onAuthFailure,
+    lockConnectivity,
+  ]);
 
-  const clearPendingCreate = useCallback(() => {
-    setPendingCreate(null);
-    setSessionEndedCreateNotice(false);
+  const clearPendingWrite = useCallback(() => {
+    setPendingWrite(null);
+    setSessionEndedWriteNotice(false);
   }, []);
 
   return {
     company,
     companyLoading,
     companyError,
+    overviewTotals,
+    overviewLoading,
     branches,
     branchesLoading,
     branchesError,
@@ -718,11 +881,14 @@ export function useHr({
     departmentLookup,
     connectivityLocked,
     reconnecting,
-    pendingCreate,
-    sessionEndedCreateNotice,
+    pendingWrite,
+    sessionEndedWriteNotice,
+    getHrEpoch,
+    lockConnectivity,
     clearHrState,
     reconnectAndVerify,
     loadCompany,
+    loadOverviewTotals,
     loadBranches,
     loadDepartments,
     loadEmployees,
@@ -735,7 +901,7 @@ export function useHr({
     createDepartment,
     updateDepartment,
     updateEmployee,
-    verifyPendingCreateOutcome,
-    clearPendingCreate,
+    verifyPendingWriteOutcome,
+    clearPendingWrite,
   };
 }

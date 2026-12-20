@@ -34,6 +34,7 @@ import {
   resolveEffectiveLocale,
   writeStoredLocaleOverride,
 } from './ui/i18n';
+import { AlertBanner } from './ui/primitives';
 import {
   AccentPreset,
   DEFAULT_ACCENT_PRESET,
@@ -170,6 +171,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const api: DawamApi = useMemo(() => injectedApi ?? new HttpDawamApi(''), [injectedApi]);
 
   const sessionGenRef = useRef<number>(0);
+  const legacyDataSeqRef = useRef<number>(0);
+  const payrollSeqRef = useRef<number>(0);
+  const reverifySeqRef = useRef<number>(0);
   const broadcastRef = useRef<BroadcastChannel | null>(null);
 
   const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
@@ -214,6 +218,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   }, [sessionActor, resolvedOrigin]);
 
   const clearUiMemoryState = useCallback(() => {
+    legacyDataSeqRef.current += 1;
+    payrollSeqRef.current += 1;
     setSessionActor(null);
     setBootstrap(null);
     setEvents([]);
@@ -232,6 +238,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const bumpSessionGeneration = useCallback(
     (options: { preserveCsrf?: 'none' | 'logout' | 'active' } = {}): number => {
       sessionGenRef.current += 1;
+      legacyDataSeqRef.current += 1;
+      payrollSeqRef.current += 1;
+      reverifySeqRef.current += 1;
       api.advanceSessionGeneration?.({ preserveCsrf: options.preserveCsrf ?? 'none' });
       return sessionGenRef.current;
     },
@@ -274,186 +283,208 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     [outbox, currentScope],
   );
 
+  // Ref for HR lock/clear callbacks so loadProtectedData and refreshPayrollOnly can invoke them safely.
+  const hrLockRef = useRef<() => void>(() => {});
+  const hrClearRef = useRef<(opts?: { preservePendingWrite?: boolean; markSessionEnded?: boolean }) => void>(() => {});
+
+  const reconcileAuthorityChange = useCallback(
+    async (knownActor?: BootstrapActor, customNotice?: string) => {
+      const switchedGen = bumpSessionGeneration({ preserveCsrf: 'active' });
+      hrClearRef.current({ preservePendingWrite: false, markSessionEnded: true });
+      clearUiMemoryState();
+
+      let authoritative: BootstrapActor;
+      if (knownActor) {
+        authoritative = normalizeActor(knownActor);
+      } else {
+        try {
+          const freshMe = await api.me();
+          if (switchedGen !== sessionGenRef.current) return;
+          authoritative = normalizeActor(freshMe.actor);
+        } catch (meErr) {
+          if (switchedGen !== sessionGenRef.current) return;
+          if (isAuthFailureError(meErr)) {
+            handleAuthFailure();
+          } else {
+            hrLockRef.current();
+            setApiError(formatApiError(meErr));
+          }
+          return;
+        }
+      }
+
+      setSessionActor(authoritative);
+      setAuthStatus('authenticated');
+      const verifiedScope: OutboxScope = {
+        companyId: authoritative.companyId,
+        actorId: authoritative.id,
+        apiOrigin: resolvedOrigin,
+      };
+      await refreshOutbox(verifiedScope, switchedGen);
+      if (switchedGen !== sessionGenRef.current) return;
+      setStatusNotice(
+        customNotice ?? 'تم اكتشاف تغير نطاق الجلسة؛ تم تحديث العرض وفق الهوية الموثقة الحالية.',
+      );
+      // Reload protected data for the verified new actor (guarded by switchedGen).
+      void loadProtectedDataRef.current(authoritative, switchedGen);
+    },
+    [bumpSessionGeneration, clearUiMemoryState, api, handleAuthFailure, resolvedOrigin, refreshOutbox],
+  );
+
   const loadProtectedData = useCallback(
     async (actorOverride?: BootstrapActor, expectedGen?: number) => {
       const gen = expectedGen ?? sessionGenRef.current;
+      const seq = ++legacyDataSeqRef.current;
       const activeActor = actorOverride ? normalizeActor(actorOverride) : sessionActor;
       if (!activeActor) return;
+
+      const isCurrentLoad = () => gen === sessionGenRef.current && seq === legacyDataSeqRef.current;
 
       setLoadingData(true);
       setApiError(null);
       try {
         const boot = await api.bootstrap();
-        if (gen !== sessionGenRef.current) return;
+        if (!isCurrentLoad()) return;
 
-        // Verify full actor tuple (id, companyId, role, normalized employeeId) before publishing bootstrap.
+        // Verify full actor tuple (id, companyId, role, normalized employeeId) before using bootstrap.
         if (!isSameActorTuple(boot.actor, activeActor)) {
-          const switchedGen = bumpSessionGeneration({ preserveCsrf: 'none' });
-          clearUiMemoryState();
-          try {
-            const freshMe = await api.me();
-            if (switchedGen !== sessionGenRef.current) return;
-            const normalized = normalizeActor(freshMe.actor);
-            setSessionActor(normalized);
-            setAuthStatus('authenticated');
-            setStatusNotice('تم اكتشاف تغير نطاق الجلسة؛ تم تحديث العرض وفق الهوية الموثقة الحالية.');
-            await refreshOutbox(
-              {
-                companyId: normalized.companyId,
-                actorId: normalized.id,
-                apiOrigin: resolvedOrigin,
-              },
-              switchedGen,
-            );
-          } catch (meErr) {
-            if (switchedGen !== sessionGenRef.current) return;
-            if (isAuthFailureError(meErr)) {
-              handleAuthFailure();
-            } else {
-              setApiError(formatApiError(meErr));
-            }
-          }
+          await reconcileAuthorityChange(undefined);
           return;
         }
 
-        setBootstrap(boot);
-
         const role = boot.actor.role;
+        const ownEmpId = boot.actor.employeeId ?? boot.actor.id;
         const targetEmpId =
           role === 'employee'
-            ? (boot.actor.employeeId ?? boot.actor.id)
+            ? ownEmpId
             : boot.employees.some((e) => e.id === payrollEmployeeId)
               ? payrollEmployeeId
               : (boot.employees[0]?.id ?? '');
 
+        if (role === 'kiosk') {
+          setBootstrap(boot);
+          setEvents([]);
+          setPayroll(null);
+          return;
+        }
+
+        const [attRes, payRes] = await Promise.all([
+          api.listAttendance(),
+          targetEmpId ? api.payrollPreview(targetEmpId, payrollMonth) : Promise.resolve(null),
+        ]);
+        if (!isCurrentLoad()) return;
+
+        // Guard publication against cross-tab cookie switch while legacy GETs were in flight
+        // (even when BroadcastChannel is absent or delayed).
+        const postMe = await api.me();
+        if (!isCurrentLoad()) return;
+
+        if (!isSameActorTuple(postMe.actor, activeActor)) {
+          await reconcileAuthorityChange(postMe.actor);
+          return;
+        }
+
+        // Defense-in-depth scope check for employee payloads.
+        if (role === 'employee') {
+          const attMismatch = attRes.events.some((ev) => ev.employeeId !== ownEmpId);
+          const payMismatch = payRes !== null && payRes.employeeId !== ownEmpId;
+          if (attMismatch || payMismatch) {
+            await reconcileAuthorityChange(undefined);
+            return;
+          }
+        }
+
+        setBootstrap(boot);
         if (targetEmpId && targetEmpId !== payrollEmployeeId) {
           setPayrollEmployeeId(targetEmpId);
         }
-
-        if (role === 'kiosk') {
-          setEvents([]);
-          setPayroll(null);
-        } else {
-          const [attRes, payRes] = await Promise.all([
-            api.listAttendance(),
-            targetEmpId
-              ? api.payrollPreview(targetEmpId, payrollMonth)
-              : Promise.resolve(null),
-          ]);
-          if (gen !== sessionGenRef.current) return;
-          setEvents(attRes.events);
-          setPayroll(payRes);
-        }
+        setEvents(attRes.events);
+        setPayroll(payRes);
       } catch (err) {
-        if (gen !== sessionGenRef.current) return;
+        if (!isCurrentLoad()) return;
         if (isAuthFailureError(err)) {
           handleAuthFailure();
           return;
+        }
+        if (err instanceof ApiClientError && err.isNetworkError) {
+          hrLockRef.current();
         }
         setApiError(formatApiError(err));
         setBootstrap(null);
         setEvents([]);
         setPayroll(null);
       } finally {
-        if (gen === sessionGenRef.current) {
+        if (isCurrentLoad()) {
           setLoadingData(false);
         }
       }
     },
-    [
-      api,
-      sessionActor,
-      payrollEmployeeId,
-      payrollMonth,
-      handleAuthFailure,
-      bumpSessionGeneration,
-      clearUiMemoryState,
-      refreshOutbox,
-      resolvedOrigin,
-    ],
+    [api, sessionActor, payrollEmployeeId, payrollMonth, handleAuthFailure, reconcileAuthorityChange],
   );
+
+  const loadProtectedDataRef = useRef(loadProtectedData);
+  loadProtectedDataRef.current = loadProtectedData;
 
   const refreshPayrollOnly = useCallback(async () => {
     const gen = sessionGenRef.current;
+    const seq = ++payrollSeqRef.current;
     if (!sessionActor || !bootstrap || bootstrap.actor.role === 'kiosk') return;
-    const targetId =
-      bootstrap.actor.role === 'employee'
-        ? (bootstrap.actor.employeeId ?? bootstrap.actor.id)
-        : payrollEmployeeId;
+    const activeActor = normalizeActor(sessionActor);
+    const ownEmpId = activeActor.employeeId ?? activeActor.id;
+    const targetId = activeActor.role === 'employee' ? ownEmpId : payrollEmployeeId;
     if (!targetId) return;
+
+    const isCurrentPayroll = () => gen === sessionGenRef.current && seq === payrollSeqRef.current;
 
     setLoadingData(true);
     setApiError(null);
     try {
+      // Pre-check server authority before dispatching standalone legacy payroll preview.
+      const preMe = await api.me();
+      if (!isCurrentPayroll()) return;
+      if (!isSameActorTuple(preMe.actor, activeActor)) {
+        await reconcileAuthorityChange(preMe.actor);
+        return;
+      }
+
       const payRes = await api.payrollPreview(targetId, payrollMonth);
-      if (gen !== sessionGenRef.current) return;
+      if (!isCurrentPayroll()) return;
+
+      // Post-check server authority before publishing cookie-authenticated payroll result.
+      const postMe = await api.me();
+      if (!isCurrentPayroll()) return;
+      if (!isSameActorTuple(postMe.actor, activeActor)) {
+        await reconcileAuthorityChange(postMe.actor);
+        return;
+      }
+      if (activeActor.role === 'employee' && payRes.employeeId !== ownEmpId) {
+        await reconcileAuthorityChange(undefined);
+        return;
+      }
+
       setPayroll(payRes);
     } catch (err) {
-      if (gen !== sessionGenRef.current) return;
+      if (!isCurrentPayroll()) return;
       if (isAuthFailureError(err)) {
         handleAuthFailure();
         return;
       }
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        hrLockRef.current();
+      }
       setApiError(formatApiError(err));
     } finally {
-      if (gen === sessionGenRef.current) {
+      if (isCurrentPayroll()) {
         setLoadingData(false);
       }
     }
-  }, [api, sessionActor, bootstrap, payrollEmployeeId, payrollMonth, handleAuthFailure]);
-
-  const applySessionSwitch = useCallback(
-    async (newActorRaw: BootstrapActor, customNotice?: string) => {
-      const newActor = normalizeActor(newActorRaw);
-      const switchedGen = bumpSessionGeneration({ preserveCsrf: 'active' });
-      clearUiMemoryState();
-      setSessionActor(newActor);
-      setAuthStatus('authenticated');
-      const verifiedScope: OutboxScope = {
-        companyId: newActor.companyId,
-        actorId: newActor.id,
-        apiOrigin: resolvedOrigin,
-      };
-      await refreshOutbox(verifiedScope, switchedGen);
-      if (switchedGen !== sessionGenRef.current) return;
-      await loadProtectedData(newActor, switchedGen);
-      if (switchedGen !== sessionGenRef.current) return;
-      setStatusNotice(
-        customNotice ?? 'تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.',
-      );
-    },
-    [bumpSessionGeneration, clearUiMemoryState, resolvedOrigin, refreshOutbox, loadProtectedData],
-  );
+  }, [api, sessionActor, bootstrap, payrollEmployeeId, payrollMonth, handleAuthFailure, reconcileAuthorityChange]);
 
   const handleHrScopeChanged = useCallback(
     async (freshActor?: BootstrapActor) => {
-      if (freshActor) {
-        await applySessionSwitch(freshActor, messages.hrScopeChangedNotice);
-        return;
-      }
-      const switchedGen = bumpSessionGeneration({ preserveCsrf: 'none' });
-      clearUiMemoryState();
-      try {
-        const meRes = await api.me();
-        if (switchedGen !== sessionGenRef.current) return;
-        await applySessionSwitch(meRes.actor, messages.hrScopeChangedNotice);
-      } catch (err) {
-        if (switchedGen !== sessionGenRef.current) return;
-        if (isAuthFailureError(err)) {
-          handleAuthFailure();
-        } else {
-          setStatusNotice(messages.hrScopeChangedNotice);
-        }
-      }
+      await reconcileAuthorityChange(freshActor, messages.hrScopeChangedNotice);
     },
-    [
-      applySessionSwitch,
-      messages.hrScopeChangedNotice,
-      bumpSessionGeneration,
-      clearUiMemoryState,
-      api,
-      handleAuthFailure,
-    ],
+    [reconcileAuthorityChange, messages.hrScopeChangedNotice],
   );
 
   const handleCompanyLoaded = useCallback((loaded: HrCompany | null) => {
@@ -479,6 +510,32 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     onCompanyLoaded: handleCompanyLoaded,
   });
 
+  hrLockRef.current = hr.lockConnectivity;
+  hrClearRef.current = hr.clearHrState;
+
+  // F05: Fetch safe company display preferences for ALL verified authorized roles
+  // (admin, accountant, employee, kiosk) on authentication and after reconnect unlock.
+  useEffect(() => {
+    if (
+      authStatus === 'authenticated' &&
+      sessionActor !== null &&
+      isOnline &&
+      !hr.connectivityLocked &&
+      typeof api.requestHr === 'function'
+    ) {
+      void hr.loadCompany();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    authStatus,
+    sessionActor?.id,
+    sessionActor?.companyId,
+    sessionActor?.role,
+    sessionActor?.employeeId,
+    isOnline,
+    hr.connectivityLocked,
+  ]);
+
   // Load own employee profile when employee switches to the Profile tab.
   useEffect(() => {
     if (
@@ -490,9 +547,6 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       typeof api.requestHr === 'function'
     ) {
       void hr.loadOwnProfile();
-      if (!hr.company) {
-        void hr.loadCompany();
-      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authStatus, sessionActor?.role, employeeSection, isOnline, hr.connectivityLocked]);
@@ -515,8 +569,10 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
 
         // Compare full actor tuple (id, companyId, role, employeeId) before flushing.
         if (!isSameActorTuple(meRes.actor, actorToVerify)) {
-          hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
-          await applySessionSwitch(meRes.actor);
+          await reconcileAuthorityChange(
+            meRes.actor,
+            'تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.',
+          );
           return;
         }
 
@@ -554,6 +610,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           handleAuthFailure();
           return;
         }
+        if (err instanceof ApiClientError && err.isNetworkError) {
+          hr.lockConnectivity();
+        }
         setStatusNotice(`تعذر التحقق من الجلسة للمزامنة: ${formatApiError(err)}`);
       } finally {
         if (gen === sessionGenRef.current) {
@@ -566,7 +625,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       api,
       hr,
       resolvedOrigin,
-      applySessionSwitch,
+      reconcileAuthorityChange,
       refreshOutbox,
       loadProtectedData,
       handleAuthFailure,
@@ -574,30 +633,46 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     ],
   );
 
+  // F03: Fail-closed session re-verification on focus/visibility/BroadcastChannel.
+  // Any non-auth network/server error clears protected HR records, invalidates HR epoch,
+  // and locks HR reads/writes even when navigator.onLine is true.
   const reverifyActiveSession = useCallback(
     async (options?: { clearHrFirst?: boolean }) => {
       const gen = sessionGenRef.current;
+      const seq = ++reverifySeqRef.current;
       if (authStatus !== 'authenticated' || !sessionActor) return;
       if (options?.clearHrFirst) {
-        hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+        hr.clearHrState({ preservePendingWrite: false, markSessionEnded: true });
       }
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        hr.lockConnectivity();
+        return;
+      }
 
+      const startEpoch = hr.getHrEpoch();
       try {
         const meRes = await api.me();
-        if (gen !== sessionGenRef.current) return;
+        if (gen !== sessionGenRef.current || seq !== reverifySeqRef.current) return;
         if (!isSameActorTuple(meRes.actor, sessionActor)) {
-          hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
-          await applySessionSwitch(meRes.actor);
+          await reconcileAuthorityChange(meRes.actor);
+          return;
+        }
+        // If an offline/connectivity transition occurred while /me was in flight,
+        // hrEpoch has changed: never unlock HR from a pre-offline verification.
+        if (startEpoch !== hr.getHrEpoch()) {
+          return;
         }
       } catch (err) {
         if (gen !== sessionGenRef.current) return;
         if (isAuthFailureError(err)) {
           handleAuthFailure();
+          return;
         }
+        // Fail closed on network/server errors even when navigator.onLine is true.
+        hr.lockConnectivity();
       }
     },
-    [authStatus, sessionActor, api, hr, applySessionSwitch, handleAuthFailure],
+    [authStatus, sessionActor, isOnline, api, hr, reconcileAuthorityChange, handleAuthFailure],
   );
 
   const checkInitialSession = useCallback(async () => {
@@ -698,7 +773,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     }
   }, [reverifyActiveSession]);
 
-  // Reverify on focus/visibility return to detect cross-tab session changes.
+  // Reverify on focus/visibility return to detect cross-tab session changes or connectivity loss.
   useEffect(() => {
     function onFocus() {
       void reverifyActiveSession();
@@ -744,7 +819,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     }
 
     const gen = bumpSessionGeneration({ preserveCsrf: 'none' });
-    hr.clearHrState({ preservePendingCreate: false });
+    hr.clearHrState({ preservePendingWrite: false });
     clearUiMemoryState();
     setAuthBusy(true);
     setLoginError(null);
@@ -814,7 +889,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     setLogoutLockDurable(markerSaved);
     // Synchronize React and HTTP client generations; retain only logout CSRF snapshot.
     const gen = bumpSessionGeneration({ preserveCsrf: 'logout' });
-    hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+    hr.clearHrState({ preservePendingWrite: false, markSessionEnded: true });
     clearUiMemoryState();
     setAuthBusy(true);
     setOfflineLogoutError(null);
@@ -893,7 +968,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
         return;
       }
-      hr.clearHrState({ preservePendingCreate: false });
+      hr.clearHrState({ preservePendingWrite: false });
       clearSensitiveMemoryState();
       notifyOtherTabs();
       setAuthBusy(false);
@@ -907,7 +982,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
           return;
         }
-        hr.clearHrState({ preservePendingCreate: false });
+        hr.clearHrState({ preservePendingWrite: false });
         clearSensitiveMemoryState();
         notifyOtherTabs();
         setAuthBusy(false);
@@ -956,6 +1031,17 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
 
     setSyncingOutbox(true);
     try {
+      // Verify complete actor tuple before dispatching online queued event.
+      const preMe = await api.me();
+      if (gen !== sessionGenRef.current) return;
+      if (!isSameActorTuple(preMe.actor, sessionActor)) {
+        await reconcileAuthorityChange(
+          preMe.actor,
+          'تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.',
+        );
+        return;
+      }
+
       const { record: sent, authFailure, cancelled } = await outbox.sendItem(
         record.clientEventId,
         api,
@@ -992,6 +1078,16 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           `بقي الحدث في صندوق المزامنة المحلي: ${sent.lastError ?? 'تعذر الإرسال للخادم'}.`,
         );
       }
+    } catch (err) {
+      if (gen !== sessionGenRef.current) return;
+      if (isAuthFailureError(err)) {
+        handleAuthFailure();
+        return;
+      }
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        hr.lockConnectivity();
+      }
+      setStatusNotice(`تعذر التحقق من الجلسة قبل الإرسال: ${formatApiError(err)}`);
     } finally {
       if (gen === sessionGenRef.current) {
         setSyncingOutbox(false);
@@ -1014,8 +1110,10 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       if (gen !== sessionGenRef.current) return;
 
       if (!isSameActorTuple(meRes.actor, sessionActor)) {
-        hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
-        await applySessionSwitch(meRes.actor);
+        await reconcileAuthorityChange(
+          meRes.actor,
+          'تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.',
+        );
         return;
       }
 
@@ -1045,6 +1143,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       if (isAuthFailureError(err)) {
         handleAuthFailure();
         return;
+      }
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        hr.lockConnectivity();
       }
       setStatusNotice(`تعذرت إعادة المحاولة: ${formatApiError(err)}`);
     } finally {
@@ -1249,7 +1350,29 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
               }}
             />
           ) : (
-            legacyAttendanceSection
+            <>
+              {(!isOnline || hr.connectivityLocked) && (
+                <AlertBanner
+                  variant="warn"
+                  title={messages.hrOfflineBannerTitle}
+                  action={
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={!isOnline || hr.reconnecting}
+                      onClick={() => void hr.reconnectAndVerify()}
+                    >
+                      {hr.reconnecting
+                        ? messages.hrReconnectVerifying
+                        : messages.hrReconnectVerifyBtn}
+                    </button>
+                  }
+                >
+                  {messages.hrOfflineBannerBody}
+                </AlertBanner>
+              )}
+              {legacyAttendanceSection}
+            </>
           )}
         </>
       )}

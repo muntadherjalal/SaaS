@@ -98,6 +98,13 @@ export function Organization({ messages, role, hr, isOnline }: OrganizationProps
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [locked, tab, page, appliedQ]);
 
+  // Clear local draft ID when pendingWrite is explicitly dismissed.
+  useEffect(() => {
+    if (hr.pendingWrite === null && draftCreateId && !createBusy && !createError) {
+      setDraftCreateId(null);
+    }
+  }, [hr.pendingWrite, draftCreateId, createBusy, createError]);
+
   function switchTab(next: OrgTab) {
     setTab(next);
     setPage(1);
@@ -305,80 +312,6 @@ export function Organization({ messages, role, hr, isOnline }: OrganizationProps
           {messages.orgDepartmentsTab}
         </button>
       </div>
-
-      {hr.sessionEndedCreateNotice && (
-        <AlertBanner
-          variant="warn"
-          title={messages.hrUnknownOutcomeTitle}
-          action={
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => hr.clearPendingCreate()}
-            >
-              {messages.hrCloseBtn}
-            </button>
-          }
-        >
-          {messages.hrOutcomeSessionEndedBody}
-        </AlertBanner>
-      )}
-
-      {hr.pendingCreate && (
-        <AlertBanner
-          variant="warn"
-          title={
-            hr.pendingCreate.status === 'found'
-              ? messages.hrOutcomeFoundTitle
-              : messages.hrUnknownOutcomeTitle
-          }
-          action={
-            <div className="btn-row">
-              {hr.pendingCreate.status === 'unknown' && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!isOnline || hr.reconnecting}
-                  onClick={() => void hr.verifyPendingCreateOutcome()}
-                >
-                  {messages.hrVerifyOutcomeBtn}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => {
-                  hr.clearPendingCreate();
-                  setDraftCreateId(null);
-                  setCreateName('');
-                }}
-              >
-                {messages.hrStartFreshCreateBtn}
-              </button>
-            </div>
-          }
-        >
-          {hr.pendingCreate.status === 'unknown' && (
-            <>
-              {messages.hrUnknownOutcomeBody}{' '}
-              <span className="mono">({hr.pendingCreate.id})</span>
-            </>
-          )}
-          {hr.pendingCreate.status === 'found' && hr.pendingCreate.foundRecord && (
-            <>
-              {messages.hrOutcomeFoundBody}{' '}
-              <strong>{hr.pendingCreate.foundRecord.name}</strong>{' '}
-              <span className="mono">({hr.pendingCreate.foundRecord.id})</span>
-            </>
-          )}
-          {hr.pendingCreate.status === 'not_found' && (
-            <>
-              {messages.hrOutcomeNotFoundBody}{' '}
-              <span className="mono">({hr.pendingCreate.id})</span>
-            </>
-          )}
-        </AlertBanner>
-      )}
 
       {renameSuccess && <AlertBanner variant="ok">{renameSuccess}</AlertBanner>}
 

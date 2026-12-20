@@ -164,7 +164,17 @@ export class HttpDawamApi implements DawamApi {
     }
 
     let parsed: unknown = null;
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Response stream interrupted';
+      throw new ApiClientError(`انقطع الاتصال أثناء قراءة استجابة الخادم (${detail})`, {
+        status: 0,
+        code: 'NETWORK_ERROR',
+        isNetworkError: true,
+      });
+    }
     if (text) {
       try {
         parsed = JSON.parse(text);
