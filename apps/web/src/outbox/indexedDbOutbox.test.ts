@@ -3,37 +3,38 @@ import { ApiClientError } from '../api/client';
 import { FixtureDawamApi } from '../api/fixtureClient';
 import { DawamApi } from '../api/types';
 import {
-  DEFAULT_V2_OUTBOX_DB_NAME,
+  DEFAULT_V4_OUTBOX_DB_NAME,
   IndexedDbOutbox,
   OutboxScope,
 } from './indexedDbOutbox';
 
 function uniqueDbName(label: string): string {
-  return `test_outbox_v2_${label}_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  return `test_outbox_v4_${label}_${Date.now()}_${Math.random().toString(16).slice(2)}`;
 }
 
 const SCOPE_EMP1: OutboxScope = {
   companyId: 'company-1',
   actorId: 'employee-1',
-  apiOrigin: 'http://127.0.0.1:5174',
+  apiOrigin: 'http://127.0.0.1:5175',
 };
 
 const SCOPE_EMP2: OutboxScope = {
   companyId: 'company-1',
   actorId: 'employee-2',
-  apiOrigin: 'http://127.0.0.1:5174',
+  apiOrigin: 'http://127.0.0.1:5175',
 };
 
 const SCOPE_OTHER_COMPANY: OutboxScope = {
   companyId: 'company-2',
   actorId: 'employee-1',
-  apiOrigin: 'http://127.0.0.1:5174',
+  apiOrigin: 'http://127.0.0.1:5175',
 };
 
-describe('IndexedDbOutbox (V2 Principal-Scoped)', () => {
-  it('uses a new versioned V2 IndexedDB namespace distinct from V1', () => {
-    expect(DEFAULT_V2_OUTBOX_DB_NAME).toBe('dawam_outbox_v2');
-    expect(DEFAULT_V2_OUTBOX_DB_NAME).not.toBe('dawam_demo_outbox_v1');
+describe('IndexedDbOutbox (V4 Principal-Scoped)', () => {
+  it('uses a new versioned V4 IndexedDB namespace distinct from V1 and V2', () => {
+    expect(DEFAULT_V4_OUTBOX_DB_NAME).toBe('dawam_outbox_v4');
+    expect(DEFAULT_V4_OUTBOX_DB_NAME).not.toBe('dawam_demo_outbox_v1');
+    expect(DEFAULT_V4_OUTBOX_DB_NAME).not.toBe('dawam_outbox_v2');
   });
 
   it('persists queued events across reload and keeps clientEventId stable on retry', async () => {

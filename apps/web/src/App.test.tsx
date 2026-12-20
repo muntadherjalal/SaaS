@@ -306,18 +306,21 @@ describe('Dawam V2-002 App', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('طريقة التحقق غير متوافقة');
   });
 
-  it('excludes /api/* and /health from service worker cache and uses versioned v2 shell cache', () => {
-    expect(swSource).toContain("const SHELL_CACHE = 'dawam-shell-v2'");
-    expect(swSource).toContain("url.pathname.startsWith('/api/')");
+  it('excludes /api, /api/*, and /health from service worker cache and uses isolated v4 own-cache lookup', () => {
+    expect(swSource).toContain("const SHELL_CACHE = 'dawam-shell-v4'");
+    expect(swSource).toContain("url.pathname === '/api' || url.pathname.startsWith('/api/')");
     expect(swSource).toContain("url.pathname === '/health'");
     expect(swSource).toContain("request.headers.has('X-Dawam-CSRF')");
+    expect(swSource).toContain("request.headers.has('X-Dawam-HR-Context')");
+    expect(swSource).not.toContain('caches.match(');
+    expect(swSource).toContain('event.waitUntil(safeCachePut(');
   });
 
-  it('enforces strictPort 5174 on loopback 127.0.0.1 for server and preview with /api and /health proxy', () => {
+  it('enforces strictPort 5175 on loopback 127.0.0.1 for server and preview with /api and /health proxy to 3003', () => {
     expect(viteConfigSource).toContain("host: '127.0.0.1'");
-    expect(viteConfigSource).toContain('port: 5174');
+    expect(viteConfigSource).toContain('port: 5175');
     expect(viteConfigSource).toContain('strictPort: true');
-    expect(viteConfigSource).toContain("target: 'http://127.0.0.1:3002'");
+    expect(viteConfigSource).toContain("target: 'http://127.0.0.1:3003'");
     expect(viteConfigSource).toContain('preview:');
     expect(viteConfigSource).toContain('proxy: API_PROXY');
   });

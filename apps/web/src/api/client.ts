@@ -4,11 +4,14 @@ import {
   AttendanceEventInput,
   AttendanceListResponse,
   AuthSessionResponse,
+  BootstrapActor,
   BootstrapResponse,
   DawamApi,
   HealthResponse,
   LoginRequest,
   PayrollPreview,
+  buildHrContextHeader,
+  normalizeActor,
 } from './types';
 
 export class ApiClientError extends Error {
@@ -32,6 +35,10 @@ export function isAuthFailureError(err: unknown): boolean {
   return false;
 }
 
+export function isSessionScopeChangedError(err: unknown): boolean {
+  return err instanceof ApiClientError && err.status === 409 && err.code === 'SESSION_SCOPE_CHANGED';
+}
+
 /**
  * Only HTTP 401 confirms the server session is no longer active.
  * A 403 CSRF_INVALID response is NOT proof of session revocation.
@@ -52,6 +59,7 @@ export class HttpDawamApi implements DawamApi {
   private readonly fetchImpl: typeof fetch;
   private csrfToken: string | null = null;
   private logoutCsrfToken: string | null = null;
+  private verifiedActor: BootstrapActor | null = null;
   private sessionGeneration = 0;
 
   constructor(baseUrl: string = '', fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args)) {
@@ -67,6 +75,10 @@ export class HttpDawamApi implements DawamApi {
     return this.logoutCsrfToken;
   }
 
+  getVerifiedActor(): BootstrapActor | null {
+    return this.verifiedActor ? { ...this.verifiedActor } : null;
+  }
+
   getSessionGeneration(): number {
     return this.sessionGeneration;
   }
@@ -79,11 +91,13 @@ export class HttpDawamApi implements DawamApi {
     if (mode === 'logout') {
       this.logoutCsrfToken = this.csrfToken;
       this.csrfToken = null;
+      this.verifiedActor = null;
     } else if (mode === 'active') {
       this.logoutCsrfToken = null;
     } else {
       this.csrfToken = null;
       this.logoutCsrfToken = null;
+      this.verifiedActor = null;
     }
     return this.sessionGeneration;
   }
@@ -99,7 +113,11 @@ export class HttpDawamApi implements DawamApi {
   private async request<T>(
     path: string,
     init: RequestInit = {},
-    options: { csrfMode?: 'none' | 'active' | 'logout'; generation?: number } = {},
+    options: {
+      csrfMode?: 'none' | 'active' | 'logout';
+      requireHrProof?: boolean;
+      generation?: number;
+    } = {},
   ): Promise<T> {
     const requestGen = options.generation ?? this.sessionGeneration;
     const headers = new Headers(init.headers);
@@ -107,7 +125,19 @@ export class HttpDawamApi implements DawamApi {
     if (init.body !== undefined) {
       headers.set('Content-Type', 'application/json');
     }
-    if (options.csrfMode === 'active' && this.csrfToken && requestGen === this.sessionGeneration) {
+
+    if (options.requireHrProof) {
+      const snapshotCsrf = requestGen === this.sessionGeneration ? this.csrfToken : null;
+      const snapshotActor = requestGen === this.sessionGeneration ? this.verifiedActor : null;
+      if (!snapshotCsrf || !snapshotActor) {
+        throw new ApiClientError('المصادقة مطلوبة قبل الوصول إلى بيانات الموارد البشرية', {
+          status: 401,
+          code: 'AUTH_REQUIRED',
+        });
+      }
+      headers.set('X-Dawam-CSRF', snapshotCsrf);
+      headers.set('X-Dawam-HR-Context', buildHrContextHeader(snapshotActor));
+    } else if (options.csrfMode === 'active' && this.csrfToken && requestGen === this.sessionGeneration) {
       headers.set('X-Dawam-CSRF', this.csrfToken);
     } else if (options.csrfMode === 'logout' && requestGen === this.sessionGeneration) {
       const tokenForLogout = this.logoutCsrfToken ?? this.csrfToken;
@@ -122,6 +152,7 @@ export class HttpDawamApi implements DawamApi {
         ...init,
         headers,
         credentials: 'same-origin',
+        ...(options.requireHrProof ? { cache: 'no-store' as RequestCache } : {}),
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Network request failed';
@@ -159,16 +190,26 @@ export class HttpDawamApi implements DawamApi {
         status: response.status,
         code,
       });
-      if (isAuthFailureError(error) && requestGen === this.sessionGeneration) {
+      if ((isAuthFailureError(error) || isSessionScopeChangedError(error)) && requestGen === this.sessionGeneration) {
         if (options.csrfMode === 'logout') {
           this.logoutCsrfToken = null;
         }
         this.csrfToken = null;
+        this.verifiedActor = null;
       }
       throw error;
     }
 
     return parsed as T;
+  }
+
+  /**
+   * Shared HR request entry point bound to the active session-generation snapshot.
+   * Sends both session-bound X-Dawam-CSRF and canonical X-Dawam-HR-Context on GET and POST.
+   */
+  requestHr<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const gen = this.sessionGeneration;
+    return this.request<T>(path, init, { requireHrProof: true, generation: gen });
   }
 
   health(): Promise<HealthResponse> {
@@ -185,11 +226,13 @@ export class HttpDawamApi implements DawamApi {
       },
       { generation: gen },
     );
+    const normalizedActor = normalizeActor(res.actor);
     if (gen === this.sessionGeneration) {
       this.csrfToken = res.csrfToken;
       this.logoutCsrfToken = null;
+      this.verifiedActor = normalizedActor;
     }
-    return res;
+    return { ...res, actor: normalizedActor };
   }
 
   async me(): Promise<AuthSessionResponse> {
@@ -199,11 +242,13 @@ export class HttpDawamApi implements DawamApi {
       { method: 'GET' },
       { generation: gen },
     );
+    const normalizedActor = normalizeActor(res.actor);
     if (gen === this.sessionGeneration) {
       this.csrfToken = res.csrfToken;
       this.logoutCsrfToken = null;
+      this.verifiedActor = normalizedActor;
     }
-    return res;
+    return { ...res, actor: normalizedActor };
   }
 
   async logout(): Promise<void> {
@@ -216,6 +261,7 @@ export class HttpDawamApi implements DawamApi {
     if (gen === this.sessionGeneration) {
       this.csrfToken = null;
       this.logoutCsrfToken = null;
+      this.verifiedActor = null;
     }
   }
 

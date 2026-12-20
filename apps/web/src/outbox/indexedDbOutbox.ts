@@ -33,7 +33,7 @@ export interface OutboxRecord {
   receivedAt?: string;
 }
 
-export const DEFAULT_V2_OUTBOX_DB_NAME = 'dawam_outbox_v2';
+export const DEFAULT_V4_OUTBOX_DB_NAME = 'dawam_outbox_v4';
 export const MAX_TRANSIENT_ATTEMPTS = 5;
 export const DEFAULT_SYNCING_STALE_MS = 60_000;
 const STORE_NAME = 'outbox_events';
@@ -125,7 +125,7 @@ export class IndexedDbOutbox {
   private readonly dbName: string;
   private readonly inFlight = new Set<string>();
 
-  constructor(dbName: string = DEFAULT_V2_OUTBOX_DB_NAME) {
+  constructor(dbName: string = DEFAULT_V4_OUTBOX_DB_NAME) {
     this.dbName = dbName;
   }
 

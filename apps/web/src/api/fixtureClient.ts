@@ -12,9 +12,20 @@ import {
   HealthResponse,
   LoginRequest,
   PayrollPreview,
+  buildHrContextHeader,
   isCompatibleVerification,
   isDemoActor,
 } from './types';
+import {
+  HrBranch,
+  HrCompany,
+  HrDepartment,
+  HrEmployee,
+  isValidLookupId,
+  isValidUuidV4,
+  validateOptionalJobTitle,
+  validateRequiredText,
+} from '../hr/types';
 
 const SYNTHETIC_BRANCH = {
   id: 'branch-1',
@@ -90,13 +101,83 @@ const SEEDED_EVENTS: AttendanceEvent[] = [
   },
 ];
 
+interface TenantHrStore {
+  company: HrCompany;
+  branches: HrBranch[];
+  departments: HrDepartment[];
+  employees: HrEmployee[];
+}
+
+function createInitialHrStore(): Record<string, TenantHrStore> {
+  return {
+    'company-1': {
+      company: {
+        id: 'company-1',
+        displayName: 'شركة دوام التجريبية ١',
+        preferredLocale: 'ar',
+        accent: 'blue',
+        version: 1,
+      },
+      branches: [
+        { id: 'branch-1', name: 'الفرع التجريبي الأول', version: 1 },
+      ],
+      departments: [
+        { id: 'dept-ops', name: 'العمليات', version: 1 },
+        { id: 'dept-fin', name: 'المالية', version: 1 },
+      ],
+      employees: [
+        {
+          id: 'employee-1',
+          displayName: 'موظف تجريبي ١ (اصطناعي)',
+          branchId: 'branch-1',
+          departmentId: 'dept-ops',
+          jobTitle: 'منسق عمليات',
+          version: 1,
+        },
+        {
+          id: 'employee-2',
+          displayName: 'موظف تجريبي ٢ (اصطناعي)',
+          branchId: 'branch-1',
+          departmentId: null,
+          jobTitle: null,
+          version: 1,
+        },
+      ],
+    },
+    'company-2': {
+      company: {
+        id: 'company-2',
+        displayName: 'شركة دوام التجريبية ٢',
+        preferredLocale: 'en',
+        accent: 'teal',
+        version: 1,
+      },
+      branches: [
+        { id: 'branch-2', name: 'Second Synthetic Branch', version: 1 },
+      ],
+      departments: [],
+      employees: [
+        {
+          id: 'employee-3',
+          displayName: 'Synthetic Employee 3',
+          branchId: 'branch-2',
+          departmentId: null,
+          jobTitle: null,
+          version: 1,
+        },
+      ],
+    },
+  };
+}
+
 /**
- * Test-only synthetic mock implementing the V2 DawamApi contract.
+ * Test-only synthetic mock implementing the V2/V4 DawamApi contract.
  * Must NEVER be imported or used as a fallback in production App code.
  */
 export class FixtureDawamApi implements DawamApi {
   readonly kind = 'fixture' as const;
   private events: AttendanceEvent[] = [...SEEDED_EVENTS];
+  private hrStore: Record<string, TenantHrStore> = createInitialHrStore();
   private seq = 100;
   private currentActor: BootstrapActor | null;
   private currentCsrf: string | null;
@@ -112,19 +193,47 @@ export class FixtureDawamApi implements DawamApi {
   }
 
   advanceSessionGeneration(
-    options: { preserveCsrf?: 'none' | 'logout' | 'active' } = {},
+    _options: { preserveCsrf?: 'none' | 'logout' | 'active' } = {},
   ): number {
-    const mode = options.preserveCsrf ?? 'none';
     this.sessionGeneration += 1;
-    if (mode === 'none') {
-      this.currentActor = null;
-      this.currentCsrf = null;
-    }
     return this.sessionGeneration;
   }
 
   clearSession(): void {
-    this.advanceSessionGeneration();
+    this.sessionGeneration += 1;
+    this.currentActor = null;
+    this.currentCsrf = null;
+  }
+
+  getVerifiedActor(): BootstrapActor | null {
+    return this.currentActor ? { ...this.currentActor } : null;
+  }
+
+  /** Test helper to simulate concurrent server-side edits (e.g. for 409 VERSION_CONFLICT tests). */
+  bumpServerVersionForTest(entity: 'company' | 'branch' | 'department' | 'employee', id?: string): void {
+    const store = this.hrStore['company-1'];
+    if (entity === 'company') {
+      store.company = { ...store.company, version: store.company.version + 1 };
+    } else if (entity === 'branch') {
+      const target = store.branches.find((b) => b.id === id);
+      if (target) target.version += 1;
+    } else if (entity === 'department') {
+      const target = store.departments.find((d) => d.id === id);
+      if (target) target.version += 1;
+    } else if (entity === 'employee') {
+      const target = store.employees.find((e) => e.id === id);
+      if (target) target.version += 1;
+    }
+  }
+
+  /** Test helper to insert a branch/department directly on the server (e.g. lost-response reconciliation). */
+  seedServerOrgRecordForTest(entity: 'branch' | 'department', record: HrBranch | HrDepartment): void {
+    const store = this.hrStore['company-1'];
+    if (entity === 'branch') {
+      store.branches.push({ ...record });
+    } else {
+      store.departments.push({ ...record });
+    }
   }
 
   private requireActor(): BootstrapActor {
@@ -315,5 +424,343 @@ export class FixtureDawamApi implements DawamApi {
         ...(openIn ? ['يوجد تسجيل دخول غير مقترن بتسجيل خروج ضمن الشهر المحدد.'] : []),
       ],
     };
+  }
+
+  /**
+   * Test-only V4 Core HR mock mirroring the r2 contract (prefix /api/v1/hr).
+   * Enforces role checks, tenant scoping, version/name/id conflicts, and omits salary fields.
+   */
+  async requestHr<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const actor = this.requireActor();
+    // Ensure canonical context header helper works identically for actor
+    buildHrContextHeader(actor);
+
+    const method = (init.method ?? 'GET').toUpperCase();
+    const parsedUrl = new URL(path, 'http://127.0.0.1:5175');
+    const pathname = parsedUrl.pathname;
+    const tenant = this.hrStore[actor.companyId];
+    if (!tenant) {
+      throw new ApiClientError('Not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+    }
+
+    const parseBody = () => {
+      if (typeof init.body !== 'string') {
+        throw new ApiClientError('Invalid JSON body', { status: 400, code: 'INVALID_REQUEST' });
+      }
+      return JSON.parse(init.body) as Record<string, unknown>;
+    };
+
+    const paginate = <U extends { id: string }>(items: U[]) => {
+      const page = Number(parsedUrl.searchParams.get('page') ?? '1');
+      const pageSize = Number(parsedUrl.searchParams.get('pageSize') ?? '25');
+      const sorted = items.slice().sort((a, b) => a.id.localeCompare(b.id));
+      const start = (page - 1) * pageSize;
+      return {
+        items: sorted.slice(start, start + pageSize).map((item) => ({ ...item })),
+        total: sorted.length,
+        page,
+        pageSize,
+      };
+    };
+
+    // Company routes
+    if (method === 'GET' && pathname === '/api/v1/hr/company') {
+      return { ...tenant.company } as unknown as T;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/hr/company/update') {
+      if (actor.role !== 'admin') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const body = parseBody();
+      const validName = validateRequiredText(String(body.displayName ?? ''));
+      if (!validName.ok) {
+        throw new ApiClientError('Invalid displayName', { status: 400, code: 'INVALID_REQUEST' });
+      }
+      if (body.version !== tenant.company.version) {
+        throw new ApiClientError('Version conflict', { status: 409, code: 'VERSION_CONFLICT' });
+      }
+      const changed =
+        tenant.company.displayName !== validName.value ||
+        tenant.company.preferredLocale !== body.preferredLocale ||
+        tenant.company.accent !== body.accent;
+      if (changed) {
+        tenant.company = {
+          ...tenant.company,
+          displayName: validName.value,
+          preferredLocale: body.preferredLocale as HrCompany['preferredLocale'],
+          accent: body.accent as HrCompany['accent'],
+          version: tenant.company.version + 1,
+        };
+      }
+      return { ...tenant.company } as unknown as T;
+    }
+
+    // Employee own profile
+    if (method === 'GET' && pathname === '/api/v1/hr/employees/me') {
+      if (actor.role !== 'employee') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const emp = tenant.employees.find((e) => e.id === actor.employeeId);
+      if (!emp) {
+        throw new ApiClientError('Not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+      }
+      return { ...emp } as unknown as T;
+    }
+
+    // Branches
+    if (method === 'GET' && pathname === '/api/v1/hr/branches') {
+      if (actor.role !== 'admin' && actor.role !== 'accountant') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const q = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase();
+      const filtered = q
+        ? tenant.branches.filter(
+            (b) => b.name.toLowerCase().includes(q) || b.id.toLowerCase().includes(q),
+          )
+        : tenant.branches;
+      return paginate(filtered) as unknown as T;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/hr/branches') {
+      if (actor.role !== 'admin') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const body = parseBody();
+      const id = String(body.id ?? '');
+      const validName = validateRequiredText(String(body.name ?? ''));
+      if (!isValidUuidV4(id) || !validName.ok) {
+        throw new ApiClientError('Invalid branch input', { status: 400, code: 'INVALID_REQUEST' });
+      }
+      if (tenant.branches.some((b) => b.id === id)) {
+        throw new ApiClientError('ID conflict', { status: 409, code: 'ID_CONFLICT' });
+      }
+      if (tenant.branches.some((b) => b.name.trim().toLowerCase() === validName.value.toLowerCase())) {
+        throw new ApiClientError('Name conflict', { status: 409, code: 'NAME_CONFLICT' });
+      }
+      const created: HrBranch = { id, name: validName.value, version: 1 };
+      tenant.branches.push(created);
+      return { ...created } as unknown as T;
+    }
+
+    const branchMatch = /^\/api\/v1\/hr\/branches\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && branchMatch) {
+      if (actor.role !== 'admin' && actor.role !== 'accountant') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const id = decodeURIComponent(branchMatch[1]);
+      if (!isValidLookupId(id)) {
+        throw new ApiClientError('Invalid id', { status: 400, code: 'INVALID_REQUEST' });
+      }
+      const branch = tenant.branches.find((b) => b.id === id);
+      if (!branch) {
+        throw new ApiClientError('Not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+      }
+      return { ...branch } as unknown as T;
+    }
+
+    const branchUpdateMatch = /^\/api\/v1\/hr\/branches\/([^/]+)\/update$/.exec(pathname);
+    if (method === 'POST' && branchUpdateMatch) {
+      if (actor.role !== 'admin') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const id = decodeURIComponent(branchUpdateMatch[1]);
+      const branch = tenant.branches.find((b) => b.id === id);
+      if (!branch) {
+        throw new ApiClientError('Not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+      }
+      const body = parseBody();
+      const validName = validateRequiredText(String(body.name ?? ''));
+      if (!validName.ok) {
+        throw new ApiClientError('Invalid name', { status: 400, code: 'INVALID_REQUEST' });
+      }
+      if (body.version !== branch.version) {
+        throw new ApiClientError('Version conflict', { status: 409, code: 'VERSION_CONFLICT' });
+      }
+      if (
+        tenant.branches.some(
+          (b) => b.id !== id && b.name.trim().toLowerCase() === validName.value.toLowerCase(),
+        )
+      ) {
+        throw new ApiClientError('Name conflict', { status: 409, code: 'NAME_CONFLICT' });
+      }
+      if (branch.name !== validName.value) {
+        branch.name = validName.value;
+        branch.version += 1;
+      }
+      return { ...branch } as unknown as T;
+    }
+
+    // Departments
+    if (method === 'GET' && pathname === '/api/v1/hr/departments') {
+      if (actor.role !== 'admin' && actor.role !== 'accountant') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const q = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase();
+      const filtered = q
+        ? tenant.departments.filter(
+            (d) => d.name.toLowerCase().includes(q) || d.id.toLowerCase().includes(q),
+          )
+        : tenant.departments;
+      return paginate(filtered) as unknown as T;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/hr/departments') {
+      if (actor.role !== 'admin') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const body = parseBody();
+      const id = String(body.id ?? '');
+      const validName = validateRequiredText(String(body.name ?? ''));
+      if (!isValidUuidV4(id) || !validName.ok) {
+        throw new ApiClientError('Invalid department input', { status: 400, code: 'INVALID_REQUEST' });
+      }
+      if (tenant.departments.some((d) => d.id === id)) {
+        throw new ApiClientError('ID conflict', { status: 409, code: 'ID_CONFLICT' });
+      }
+      if (
+        tenant.departments.some((d) => d.name.trim().toLowerCase() === validName.value.toLowerCase())
+      ) {
+        throw new ApiClientError('Name conflict', { status: 409, code: 'NAME_CONFLICT' });
+      }
+      const created: HrDepartment = { id, name: validName.value, version: 1 };
+      tenant.departments.push(created);
+      return { ...created } as unknown as T;
+    }
+
+    const deptMatch = /^\/api\/v1\/hr\/departments\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && deptMatch) {
+      if (actor.role !== 'admin' && actor.role !== 'accountant') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const id = decodeURIComponent(deptMatch[1]);
+      const dept = tenant.departments.find((d) => d.id === id);
+      if (!dept) {
+        throw new ApiClientError('Not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+      }
+      return { ...dept } as unknown as T;
+    }
+
+    const deptUpdateMatch = /^\/api\/v1\/hr\/departments\/([^/]+)\/update$/.exec(pathname);
+    if (method === 'POST' && deptUpdateMatch) {
+      if (actor.role !== 'admin') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const id = decodeURIComponent(deptUpdateMatch[1]);
+      const dept = tenant.departments.find((d) => d.id === id);
+      if (!dept) {
+        throw new ApiClientError('Not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+      }
+      const body = parseBody();
+      const validName = validateRequiredText(String(body.name ?? ''));
+      if (!validName.ok) {
+        throw new ApiClientError('Invalid name', { status: 400, code: 'INVALID_REQUEST' });
+      }
+      if (body.version !== dept.version) {
+        throw new ApiClientError('Version conflict', { status: 409, code: 'VERSION_CONFLICT' });
+      }
+      if (
+        tenant.departments.some(
+          (d) => d.id !== id && d.name.trim().toLowerCase() === validName.value.toLowerCase(),
+        )
+      ) {
+        throw new ApiClientError('Name conflict', { status: 409, code: 'NAME_CONFLICT' });
+      }
+      if (dept.name !== validName.value) {
+        dept.name = validName.value;
+        dept.version += 1;
+      }
+      return { ...dept } as unknown as T;
+    }
+
+    // Employees list/detail/update (NO POST /employees create!)
+    if (method === 'GET' && pathname === '/api/v1/hr/employees') {
+      if (actor.role !== 'admin' && actor.role !== 'accountant') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const q = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase();
+      const branchId = parsedUrl.searchParams.get('branchId');
+      const departmentId = parsedUrl.searchParams.get('departmentId');
+
+      if (branchId && !tenant.branches.some((b) => b.id === branchId)) {
+        throw new ApiClientError('Branch not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+      }
+      if (departmentId && !tenant.departments.some((d) => d.id === departmentId)) {
+        throw new ApiClientError('Department not found', {
+          status: 404,
+          code: 'RESOURCE_NOT_FOUND',
+        });
+      }
+
+      const filtered = tenant.employees.filter((e) => {
+        if (branchId && e.branchId !== branchId) return false;
+        if (departmentId && e.departmentId !== departmentId) return false;
+        if (q) {
+          const hay = `${e.displayName} ${e.id} ${e.jobTitle ?? ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      return paginate(filtered) as unknown as T;
+    }
+
+    const empMatch = /^\/api\/v1\/hr\/employees\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && empMatch) {
+      if (actor.role !== 'admin' && actor.role !== 'accountant') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const id = decodeURIComponent(empMatch[1]);
+      const emp = tenant.employees.find((e) => e.id === id);
+      if (!emp) {
+        throw new ApiClientError('Not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+      }
+      return { ...emp } as unknown as T;
+    }
+
+    const empUpdateMatch = /^\/api\/v1\/hr\/employees\/([^/]+)\/update$/.exec(pathname);
+    if (method === 'POST' && empUpdateMatch) {
+      if (actor.role !== 'admin') {
+        throw new ApiClientError('Forbidden', { status: 403, code: 'FORBIDDEN' });
+      }
+      const id = decodeURIComponent(empUpdateMatch[1]);
+      const emp = tenant.employees.find((e) => e.id === id);
+      if (!emp) {
+        throw new ApiClientError('Not found', { status: 404, code: 'RESOURCE_NOT_FOUND' });
+      }
+      const body = parseBody();
+      const validName = validateRequiredText(String(body.displayName ?? ''));
+      const validJob = validateOptionalJobTitle(
+        body.jobTitle === null || body.jobTitle === undefined ? '' : String(body.jobTitle),
+      );
+      if (!validName.ok || !validJob.ok) {
+        throw new ApiClientError('Invalid employee update', {
+          status: 400,
+          code: 'INVALID_REQUEST',
+        });
+      }
+      if (body.version !== emp.version) {
+        throw new ApiClientError('Version conflict', { status: 409, code: 'VERSION_CONFLICT' });
+      }
+      const nextDeptId = body.departmentId === null ? null : String(body.departmentId);
+      if (nextDeptId !== null && !tenant.departments.some((d) => d.id === nextDeptId)) {
+        throw new ApiClientError('Department not found', {
+          status: 404,
+          code: 'RESOURCE_NOT_FOUND',
+        });
+      }
+      const changed =
+        emp.displayName !== validName.value ||
+        emp.departmentId !== nextDeptId ||
+        emp.jobTitle !== validJob.value;
+      if (changed) {
+        emp.displayName = validName.value;
+        emp.departmentId = nextDeptId;
+        emp.jobTitle = validJob.value;
+        emp.version += 1;
+      }
+      return { ...emp } as unknown as T;
+    }
+
+    throw new ApiClientError('Not found', { status: 404, code: 'NOT_FOUND' });
   }
 }

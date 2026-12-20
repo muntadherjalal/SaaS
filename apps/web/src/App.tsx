@@ -12,13 +12,38 @@ import {
   DawamApi,
   PayrollPreview,
   isCompatibleVerification,
+  isSameActorTuple,
+  normalizeActor,
 } from './api/types';
 import { AttendanceTable } from './components/AttendanceTable';
 import { LoginErrorState, LoginForm } from './components/LoginForm';
 import { OutboxPanel } from './components/OutboxPanel';
 import { PayrollPanel } from './components/PayrollPanel';
 import { PunchCard, PunchSubmission } from './components/PunchCard';
+import { OwnEmployeeProfile } from './hr/EmployeeProfile';
+import { Workspace } from './hr/Workspace';
+import { HrCompany } from './hr/types';
+import { useHr } from './hr/useHr';
 import { IndexedDbOutbox, OutboxRecord, OutboxScope } from './outbox/indexedDbOutbox';
+import { AppShell, EmployeeSection, WorkspaceSection } from './ui/Shell';
+import {
+  Locale,
+  applyDocumentLocale,
+  getMessages,
+  readStoredLocaleOverride,
+  resolveEffectiveLocale,
+  writeStoredLocaleOverride,
+} from './ui/i18n';
+import {
+  AccentPreset,
+  DEFAULT_ACCENT_PRESET,
+  ThemeMode,
+  applyDocumentTheme,
+  detectSystemTheme,
+  readStoredThemeMode,
+  resolveTheme,
+  writeStoredThemeMode,
+} from './ui/theme';
 
 export type AuthStatus =
   | 'checking'
@@ -26,20 +51,14 @@ export type AuthStatus =
   | 'authenticated'
   | 'offline_logout_locked';
 
-export const PENDING_LOGOUT_STORAGE_KEY = 'dawam_v2_pending_logout';
+export const PENDING_LOGOUT_STORAGE_KEY = 'dawam_v4_pending_logout';
+export const V4_TAB_SIGNAL_CHANNEL = 'dawam_v4_session_signal';
 
 export interface AppProps {
   injectedApi?: DawamApi;
   injectedOutbox?: IndexedDbOutbox;
   apiOrigin?: string;
 }
-
-const ROLE_LABELS: Record<BootstrapActor['role'], string> = {
-  admin: 'مدير النظام (admin)',
-  accountant: 'المحاسب (accountant)',
-  employee: 'موظف (employee)',
-  kiosk: 'كشك الفرع (kiosk)',
-};
 
 function formatApiError(err: unknown): string {
   if (err instanceof ApiClientError) {
@@ -52,7 +71,7 @@ function defaultApiOrigin(): string {
   if (typeof window !== 'undefined' && window.location?.origin) {
     return window.location.origin;
   }
-  return 'http://127.0.0.1:5174';
+  return 'http://127.0.0.1:5175';
 }
 
 function setPendingLogoutMarker(): boolean {
@@ -95,11 +114,63 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
 
+  // Theme & Locale preferences (localStorage stores ONLY enum values on explicit user override)
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
+  const [systemTheme, setSystemTheme] = useState(() => detectSystemTheme());
+  const [userLocaleOverride, setUserLocaleOverride] = useState<Locale | null>(() =>
+    readStoredLocaleOverride(),
+  );
+  const [companyPreferredLocale, setCompanyPreferredLocale] = useState<Locale | null>(null);
+  const [companyAccent, setCompanyAccent] = useState<AccentPreset>(DEFAULT_ACCENT_PRESET);
+  const [companyDisplayName, setCompanyDisplayName] = useState<string | null>(null);
+
+  const effectiveLocale = useMemo(
+    () => resolveEffectiveLocale(userLocaleOverride, companyPreferredLocale),
+    [userLocaleOverride, companyPreferredLocale],
+  );
+  const resolvedTheme = useMemo(
+    () => resolveTheme(themeMode, systemTheme),
+    [themeMode, systemTheme],
+  );
+  const messages = useMemo(() => getMessages(effectiveLocale), [effectiveLocale]);
+
+  useEffect(() => {
+    applyDocumentLocale(effectiveLocale);
+  }, [effectiveLocale]);
+
+  useEffect(() => {
+    applyDocumentTheme(resolvedTheme, companyAccent);
+  }, [resolvedTheme, companyAccent]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => {
+      setSystemTheme(e.matches ? 'dark' : 'light');
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    return undefined;
+  }, []);
+
+  const handleChangeLocale = useCallback((next: Locale) => {
+    setUserLocaleOverride(next);
+    writeStoredLocaleOverride(next);
+  }, []);
+
+  const handleChangeThemeMode = useCallback((next: ThemeMode) => {
+    setThemeMode(next);
+    writeStoredThemeMode(next);
+  }, []);
+
   const resolvedOrigin = useMemo(() => apiOrigin ?? defaultApiOrigin(), [apiOrigin]);
   const outbox = useMemo(() => injectedOutbox ?? new IndexedDbOutbox(), [injectedOutbox]);
   const api: DawamApi = useMemo(() => injectedApi ?? new HttpDawamApi(''), [injectedApi]);
 
   const sessionGenRef = useRef<number>(0);
+  const broadcastRef = useRef<BroadcastChannel | null>(null);
 
   const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
   const [sessionActor, setSessionActor] = useState<BootstrapActor | null>(null);
@@ -108,6 +179,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
   const [offlineLogoutError, setOfflineLogoutError] = useState<string | null>(null);
   const [logoutLockDurable, setLogoutLockDurable] = useState<boolean>(true);
+
+  const [workspaceSection, setWorkspaceSection] = useState<WorkspaceSection>('overview');
+  const [employeeSection, setEmployeeSection] = useState<EmployeeSection>('attendance');
 
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [events, setEvents] = useState<AttendanceEvent[]>([]);
@@ -120,6 +194,15 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const [syncingOutbox, setSyncingOutbox] = useState<boolean>(false);
   const [apiError, setApiError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const notifyOtherTabs = useCallback(() => {
+    try {
+      // Never transmit identity, role, companyId, or token — only an opaque change ping.
+      broadcastRef.current?.postMessage({ type: 'session_changed' });
+    } catch {
+      // Best-effort only.
+    }
+  }, []);
 
   const currentScope: OutboxScope | null = useMemo(() => {
     if (!sessionActor) return null;
@@ -139,6 +222,11 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     setOutboxItems([]);
     setApiError(null);
     setStatusNotice(null);
+    setCompanyDisplayName(null);
+    setCompanyPreferredLocale(null);
+    setCompanyAccent(DEFAULT_ACCENT_PRESET);
+    setWorkspaceSection('overview');
+    setEmployeeSection('attendance');
   }, []);
 
   const bumpSessionGeneration = useCallback(
@@ -189,7 +277,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const loadProtectedData = useCallback(
     async (actorOverride?: BootstrapActor, expectedGen?: number) => {
       const gen = expectedGen ?? sessionGenRef.current;
-      const activeActor = actorOverride ?? sessionActor;
+      const activeActor = actorOverride ? normalizeActor(actorOverride) : sessionActor;
       if (!activeActor) return;
 
       setLoadingData(true);
@@ -197,6 +285,36 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       try {
         const boot = await api.bootstrap();
         if (gen !== sessionGenRef.current) return;
+
+        // Verify full actor tuple (id, companyId, role, normalized employeeId) before publishing bootstrap.
+        if (!isSameActorTuple(boot.actor, activeActor)) {
+          const switchedGen = bumpSessionGeneration({ preserveCsrf: 'none' });
+          clearUiMemoryState();
+          try {
+            const freshMe = await api.me();
+            if (switchedGen !== sessionGenRef.current) return;
+            const normalized = normalizeActor(freshMe.actor);
+            setSessionActor(normalized);
+            setAuthStatus('authenticated');
+            setStatusNotice('تم اكتشاف تغير نطاق الجلسة؛ تم تحديث العرض وفق الهوية الموثقة الحالية.');
+            await refreshOutbox(
+              {
+                companyId: normalized.companyId,
+                actorId: normalized.id,
+                apiOrigin: resolvedOrigin,
+              },
+              switchedGen,
+            );
+          } catch (meErr) {
+            if (switchedGen !== sessionGenRef.current) return;
+            if (isAuthFailureError(meErr)) {
+              handleAuthFailure();
+            } else {
+              setApiError(formatApiError(meErr));
+            }
+          }
+          return;
+        }
 
         setBootstrap(boot);
 
@@ -242,7 +360,17 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         }
       }
     },
-    [api, sessionActor, payrollEmployeeId, payrollMonth, handleAuthFailure],
+    [
+      api,
+      sessionActor,
+      payrollEmployeeId,
+      payrollMonth,
+      handleAuthFailure,
+      bumpSessionGeneration,
+      clearUiMemoryState,
+      refreshOutbox,
+      resolvedOrigin,
+    ],
   );
 
   const refreshPayrollOnly = useCallback(async () => {
@@ -274,6 +402,101 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     }
   }, [api, sessionActor, bootstrap, payrollEmployeeId, payrollMonth, handleAuthFailure]);
 
+  const applySessionSwitch = useCallback(
+    async (newActorRaw: BootstrapActor, customNotice?: string) => {
+      const newActor = normalizeActor(newActorRaw);
+      const switchedGen = bumpSessionGeneration({ preserveCsrf: 'active' });
+      clearUiMemoryState();
+      setSessionActor(newActor);
+      setAuthStatus('authenticated');
+      const verifiedScope: OutboxScope = {
+        companyId: newActor.companyId,
+        actorId: newActor.id,
+        apiOrigin: resolvedOrigin,
+      };
+      await refreshOutbox(verifiedScope, switchedGen);
+      if (switchedGen !== sessionGenRef.current) return;
+      await loadProtectedData(newActor, switchedGen);
+      if (switchedGen !== sessionGenRef.current) return;
+      setStatusNotice(
+        customNotice ?? 'تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.',
+      );
+    },
+    [bumpSessionGeneration, clearUiMemoryState, resolvedOrigin, refreshOutbox, loadProtectedData],
+  );
+
+  const handleHrScopeChanged = useCallback(
+    async (freshActor?: BootstrapActor) => {
+      if (freshActor) {
+        await applySessionSwitch(freshActor, messages.hrScopeChangedNotice);
+        return;
+      }
+      const switchedGen = bumpSessionGeneration({ preserveCsrf: 'none' });
+      clearUiMemoryState();
+      try {
+        const meRes = await api.me();
+        if (switchedGen !== sessionGenRef.current) return;
+        await applySessionSwitch(meRes.actor, messages.hrScopeChangedNotice);
+      } catch (err) {
+        if (switchedGen !== sessionGenRef.current) return;
+        if (isAuthFailureError(err)) {
+          handleAuthFailure();
+        } else {
+          setStatusNotice(messages.hrScopeChangedNotice);
+        }
+      }
+    },
+    [
+      applySessionSwitch,
+      messages.hrScopeChangedNotice,
+      bumpSessionGeneration,
+      clearUiMemoryState,
+      api,
+      handleAuthFailure,
+    ],
+  );
+
+  const handleCompanyLoaded = useCallback((loaded: HrCompany | null) => {
+    if (!loaded) {
+      setCompanyDisplayName(null);
+      setCompanyPreferredLocale(null);
+      setCompanyAccent(DEFAULT_ACCENT_PRESET);
+      return;
+    }
+    setCompanyDisplayName(loaded.displayName);
+    setCompanyPreferredLocale(loaded.preferredLocale);
+    setCompanyAccent(loaded.accent);
+  }, []);
+
+  const hr = useHr({
+    api,
+    sessionActor,
+    authStatus,
+    isOnline,
+    sessionGenRef,
+    onAuthFailure: handleAuthFailure,
+    onScopeChanged: handleHrScopeChanged,
+    onCompanyLoaded: handleCompanyLoaded,
+  });
+
+  // Load own employee profile when employee switches to the Profile tab.
+  useEffect(() => {
+    if (
+      authStatus === 'authenticated' &&
+      sessionActor?.role === 'employee' &&
+      employeeSection === 'profile' &&
+      isOnline &&
+      !hr.connectivityLocked &&
+      typeof api.requestHr === 'function'
+    ) {
+      void hr.loadOwnProfile();
+      if (!hr.company) {
+        void hr.loadCompany();
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authStatus, sessionActor?.role, employeeSection, isOnline, hr.connectivityLocked]);
+
   const verifyAndFlushOutbox = useCallback(
     async (
       actorToVerify: BootstrapActor,
@@ -290,27 +513,18 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         const meRes = await api.me();
         if (gen !== sessionGenRef.current) return;
 
+        // Compare full actor tuple (id, companyId, role, employeeId) before flushing.
+        if (!isSameActorTuple(meRes.actor, actorToVerify)) {
+          hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+          await applySessionSwitch(meRes.actor);
+          return;
+        }
+
         const verifiedScope: OutboxScope = {
           companyId: meRes.actor.companyId,
           actorId: meRes.actor.id,
           apiOrigin: resolvedOrigin,
         };
-
-        if (
-          meRes.actor.id !== actorToVerify.id ||
-          meRes.actor.companyId !== actorToVerify.companyId
-        ) {
-          // Session switched on the server; advance generation, clear old view, and never replay prior user's outbox.
-          const switchedGen = bumpSessionGeneration({ preserveCsrf: 'active' });
-          clearUiMemoryState();
-          setSessionActor(meRes.actor);
-          await refreshOutbox(verifiedScope, switchedGen);
-          if (switchedGen !== sessionGenRef.current) return;
-          await loadProtectedData(meRes.actor, switchedGen);
-          if (switchedGen !== sessionGenRef.current) return;
-          setStatusNotice('تم اكتشاف تبديل الجلسة على الخادم؛ تم تحديث العرض للمستخدم الحالي فقط.');
-          return;
-        }
 
         const summary = await outbox.flushPending(api, verifiedScope, {
           includeFailed: true,
@@ -350,14 +564,40 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     [
       isOnline,
       api,
+      hr,
       resolvedOrigin,
-      bumpSessionGeneration,
-      clearUiMemoryState,
+      applySessionSwitch,
       refreshOutbox,
       loadProtectedData,
       handleAuthFailure,
       outbox,
     ],
+  );
+
+  const reverifyActiveSession = useCallback(
+    async (options?: { clearHrFirst?: boolean }) => {
+      const gen = sessionGenRef.current;
+      if (authStatus !== 'authenticated' || !sessionActor) return;
+      if (options?.clearHrFirst) {
+        hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+      try {
+        const meRes = await api.me();
+        if (gen !== sessionGenRef.current) return;
+        if (!isSameActorTuple(meRes.actor, sessionActor)) {
+          hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+          await applySessionSwitch(meRes.actor);
+        }
+      } catch (err) {
+        if (gen !== sessionGenRef.current) return;
+        if (isAuthFailureError(err)) {
+          handleAuthFailure();
+        }
+      }
+    },
+    [authStatus, sessionActor, api, hr, applySessionSwitch, handleAuthFailure],
   );
 
   const checkInitialSession = useCallback(async () => {
@@ -395,16 +635,17 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     try {
       const meRes = await api.me();
       if (gen !== sessionGenRef.current) return;
-      setSessionActor(meRes.actor);
+      const normalized = normalizeActor(meRes.actor);
+      setSessionActor(normalized);
       setAuthStatus('authenticated');
       const scope: OutboxScope = {
-        companyId: meRes.actor.companyId,
-        actorId: meRes.actor.id,
+        companyId: normalized.companyId,
+        actorId: normalized.id,
         apiOrigin: resolvedOrigin,
       };
       await refreshOutbox(scope, gen);
       if (gen !== sessionGenRef.current) return;
-      await loadProtectedData(meRes.actor, gen);
+      await loadProtectedData(normalized, gen);
     } catch (err) {
       if (gen !== sessionGenRef.current) return;
       clearSensitiveMemoryState();
@@ -439,6 +680,42 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Best-effort same-origin V4 tab invalidation via BroadcastChannel (no identity or token transmitted).
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return undefined;
+    try {
+      const ch = new BroadcastChannel(V4_TAB_SIGNAL_CHANNEL);
+      broadcastRef.current = ch;
+      ch.onmessage = () => {
+        void reverifyActiveSession({ clearHrFirst: true });
+      };
+      return () => {
+        ch.close();
+        broadcastRef.current = null;
+      };
+    } catch {
+      return undefined;
+    }
+  }, [reverifyActiveSession]);
+
+  // Reverify on focus/visibility return to detect cross-tab session changes.
+  useEffect(() => {
+    function onFocus() {
+      void reverifyActiveSession();
+    }
+    function onVisibilityChange() {
+      if (document.visibilityState === 'visible') {
+        void reverifyActiveSession();
+      }
+    }
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [reverifyActiveSession]);
+
   useEffect(() => {
     function onOnline() {
       setIsOnline(true);
@@ -467,6 +744,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     }
 
     const gen = bumpSessionGeneration({ preserveCsrf: 'none' });
+    hr.clearHrState({ preservePendingCreate: false });
     clearUiMemoryState();
     setAuthBusy(true);
     setLoginError(null);
@@ -476,25 +754,27 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       const res = await api.login({ username, password });
       if (gen !== sessionGenRef.current) return;
 
-      setSessionActor(res.actor);
+      const normalized = normalizeActor(res.actor);
+      setSessionActor(normalized);
       setAuthStatus('authenticated');
+      notifyOtherTabs();
 
       const scope: OutboxScope = {
-        companyId: res.actor.companyId,
-        actorId: res.actor.id,
+        companyId: normalized.companyId,
+        actorId: normalized.id,
         apiOrigin: resolvedOrigin,
       };
       await refreshOutbox(scope, gen);
       if (gen !== sessionGenRef.current) return;
 
-      await loadProtectedData(res.actor, gen);
+      await loadProtectedData(normalized, gen);
       if (gen !== sessionGenRef.current) return;
 
       const pending = await outbox.list(scope);
       if (gen !== sessionGenRef.current) return;
 
       if (pending.some((i) => i.status === 'pending' || i.status === 'failed' || i.status === 'syncing')) {
-        await verifyAndFlushOutbox(res.actor, { expectedGen: gen });
+        await verifyAndFlushOutbox(normalized, { expectedGen: gen });
       }
     } catch (err) {
       if (gen !== sessionGenRef.current) return;
@@ -534,9 +814,11 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
     setLogoutLockDurable(markerSaved);
     // Synchronize React and HTTP client generations; retain only logout CSRF snapshot.
     const gen = bumpSessionGeneration({ preserveCsrf: 'logout' });
+    hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
     clearUiMemoryState();
     setAuthBusy(true);
     setOfflineLogoutError(null);
+    notifyOtherTabs();
 
     if (!isOnline) {
       setAuthStatus('offline_logout_locked');
@@ -611,7 +893,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
         setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
         return;
       }
+      hr.clearHrState({ preservePendingCreate: false });
       clearSensitiveMemoryState();
+      notifyOtherTabs();
       setAuthBusy(false);
       setAuthStatus('unauthenticated');
       setLoginError(null);
@@ -623,7 +907,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
           setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
           return;
         }
+        hr.clearHrState({ preservePendingCreate: false });
         clearSensitiveMemoryState();
+        notifyOtherTabs();
         setAuthBusy(false);
         setAuthStatus('unauthenticated');
         setLoginError(null);
@@ -727,23 +1013,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
       const meRes = await api.me();
       if (gen !== sessionGenRef.current) return;
 
-      if (
-        meRes.actor.id !== sessionActor.id ||
-        meRes.actor.companyId !== sessionActor.companyId
-      ) {
-        const switchedGen = bumpSessionGeneration({ preserveCsrf: 'active' });
-        clearUiMemoryState();
-        setSessionActor(meRes.actor);
-        await refreshOutbox(
-          {
-            companyId: meRes.actor.companyId,
-            actorId: meRes.actor.id,
-            apiOrigin: resolvedOrigin,
-          },
-          switchedGen,
-        );
-        if (switchedGen !== sessionGenRef.current) return;
-        await loadProtectedData(meRes.actor, switchedGen);
+      if (!isSameActorTuple(meRes.actor, sessionActor)) {
+        hr.clearHrState({ preservePendingCreate: false, markSessionEnded: true });
+        await applySessionSwitch(meRes.actor);
         return;
       }
 
@@ -795,194 +1067,193 @@ export function App({ injectedApi, injectedOutbox, apiOrigin }: AppProps) {
   const effectiveRole = sessionActor?.role ?? null;
   const employees = bootstrap?.employees ?? [];
 
-  return (
-    <>
-      <div className="demo-ribbon" role="banner">
-        <span>
-          <strong>نموذج أولي تجريبي (V2 Auth)</strong> — بيانات اصطناعية فقط، بدون بيانات حقيقية أو نشر إنتاجي.
-        </span>
-        <span>
-          {sessionActor
-            ? `الجلسة الموثقة: ${sessionActor.id} · ${sessionActor.companyId}`
-            : 'غير مصادق'}
-        </span>
-      </div>
-
-      <div className="app-shell">
-        <header className="topbar">
-          <div className="brand-block">
-            <h1>دوام — بوابة الحضور التجريبية</h1>
-            <p>
-              {authStatus === 'authenticated' && sessionActor
-                ? `${bootstrap?.branch.name ?? 'الفرع التجريبي'} · ${ROLE_LABELS[sessionActor.role]}`
-                : 'واجهة PWA عربية أولاً (RTL) بمصادقة جلسة الخادم'}
-            </p>
-            <div className="status-bar" style={{ marginTop: '0.5rem' }}>
-              <span className={`pill ${isOnline ? 'ok' : 'warn'}`}>
-                {isOnline ? 'الشبكة متصلة' : 'غير متصل بالشبكة'}
-              </span>
-              {authStatus === 'authenticated' && sessionActor && (
-                <span className="pill ok">جلسة موثقة ({sessionActor.role})</span>
-              )}
-            </div>
-          </div>
-
-          {authStatus === 'authenticated' && sessionActor && (
-            <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={authBusy}
-                onClick={() => void handleLogout()}
-              >
-                {authBusy ? 'جاري تسجيل الخروج...' : 'تسجيل الخروج'}
-              </button>
-            </div>
-          )}
-        </header>
-
-        {authStatus === 'checking' && (
-          <section className="card" aria-live="polite">
-            <div className="card-header">
-              <h2>التحقق من الجلسة</h2>
-              <span className="pill warn">جاري الفحص...</span>
-            </div>
-            <p className="muted">جاري التحقق من الجلسة الحالية عبر الخادم...</p>
-          </section>
-        )}
-
-        {authStatus === 'unauthenticated' && (
-          <LoginForm
-            loading={authBusy}
-            isOnline={isOnline}
-            error={loginError}
-            notice={loginNotice}
-            onSubmit={handleLogin}
-            onRetrySessionCheck={checkInitialSession}
+  const legacyAttendanceSection =
+    authStatus === 'authenticated' && sessionActor && effectiveRole ? (
+      <main className="main-grid">
+        {(effectiveRole === 'employee' || effectiveRole === 'kiosk') && (
+          <PunchCard
+            mode={effectiveRole === 'kiosk' ? 'kiosk' : 'employee'}
+            employees={employees}
+            fixedEmployeeId={
+              effectiveRole === 'employee'
+                ? (sessionActor.employeeId ?? sessionActor.id)
+                : undefined
+            }
+            busy={syncingOutbox}
+            onSubmitPunch={handleSubmitPunch}
           />
         )}
 
-        {authStatus === 'offline_logout_locked' && (
-          <section className="card" role="alert" aria-labelledby="offline-logout-title">
+        <OutboxPanel
+          items={outboxItems}
+          syncing={syncingOutbox}
+          onFlushPending={() => verifyAndFlushOutbox(sessionActor)}
+          onRetryItem={handleRetryItem}
+          onClearSynced={handleClearSynced}
+        />
+
+        {effectiveRole === 'kiosk' ? (
+          <section className="card card-full" aria-label="صلاحيات الكشك">
             <div className="card-header">
-              <h2 id="offline-logout-title">تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة</h2>
-              <span className="pill err">
-                {logoutLockDurable ? 'إلغاء غير مؤكد (قفل محفوظ)' : 'قفل مؤقت في الذاكرة فقط'}
-              </span>
+              <h2>{messages.kioskScopeTitle}</h2>
+              <span className="pill warn">{messages.kioskScopeBadge}</span>
             </div>
-            <p>
-              {logoutLockDurable
-                ? 'تم مسح البيانات الحساسة ورمز الحماية من الذاكرة المحلية، لكن تعذر تأكيد إلغاء الجلسة على الخادم بسبب عدم توفر الاتصال. يرجى استعادة الاتصال وإكمال تسجيل الخروج أو إعادة المصادقة قبل تنفيذ أي طلبات محمية.'
-                : 'تم مسح البيانات الحساسة من الذاكرة المحلية، لكن تعذر حفظ علامة القفل في التخزين المحلي للمتصفح (لن يستمر القفل تلقائياً بعد إعادة التحميل). يرجى استعادة الاتصال وإكمال تسجيل الخروج.'}
-            </p>
-            {offlineLogoutError && (
-              <div className="alert err">
-                <span>{offlineLogoutError}</span>
-              </div>
-            )}
-            <div className="btn-row">
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={authBusy || !isOnline}
-                onClick={() => void handleCompleteOfflineLogout()}
-              >
-                {authBusy ? 'جاري التأكيد...' : 'إكمال تسجيل الخروج / إعادة المصادقة'}
-              </button>
-            </div>
+            <p className="muted">{messages.kioskScopeBody}</p>
           </section>
-        )}
-
-        {authStatus === 'authenticated' && sessionActor && effectiveRole && (
+        ) : (
           <>
-            {apiError && (
-              <div className="alert err" role="alert">
-                <div>
-                  <strong>تعذر تحميل البيانات من الخادم: </strong>
-                  <span>{apiError}</span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => void loadProtectedData(sessionActor)}
-                >
-                  إعادة المحاولة
-                </button>
-              </div>
-            )}
+            <AttendanceTable
+              role={effectiveRole}
+              events={events}
+              employees={employees}
+              loading={loadingData}
+              onRefresh={() => loadProtectedData(sessionActor)}
+            />
 
-            {statusNotice && (
-              <div className="alert warn" role="status" aria-live="polite">
-                <span>{statusNotice}</span>
-              </div>
-            )}
-
-            <main className="main-grid">
-              {(effectiveRole === 'employee' || effectiveRole === 'kiosk') && (
-                <PunchCard
-                  mode={effectiveRole === 'kiosk' ? 'kiosk' : 'employee'}
-                  employees={employees}
-                  fixedEmployeeId={
-                    effectiveRole === 'employee'
-                      ? (sessionActor.employeeId ?? sessionActor.id)
-                      : undefined
-                  }
-                  busy={syncingOutbox}
-                  onSubmitPunch={handleSubmitPunch}
-                />
-              )}
-
-              <OutboxPanel
-                items={outboxItems}
-                syncing={syncingOutbox}
-                onFlushPending={() => verifyAndFlushOutbox(sessionActor)}
-                onRetryItem={handleRetryItem}
-                onClearSynced={handleClearSynced}
-              />
-
-              {effectiveRole === 'kiosk' ? (
-                <section className="card card-full" aria-label="صلاحيات الكشك">
-                  <div className="card-header">
-                    <h2>نطاق الكشك التجريبي</h2>
-                    <span className="pill warn">صلاحية مقيدة</span>
-                  </div>
-                  <p className="muted">
-                    حسب العقد المشترك، حساب الكشك مخصص لتسجيل حضور وانصراف موظفي الفرع فقط ولا يمكنه عرض
-                    سجلات الحضور أو معاينة الرواتب.
-                  </p>
-                </section>
-              ) : (
-                <>
-                  <AttendanceTable
-                    role={effectiveRole}
-                    events={events}
-                    employees={employees}
-                    loading={loadingData}
-                    onRefresh={() => loadProtectedData(sessionActor)}
-                  />
-
-                  <PayrollPanel
-                    role={effectiveRole}
-                    employees={employees}
-                    selectedEmployeeId={payrollEmployeeId}
-                    month={payrollMonth}
-                    preview={payroll}
-                    loading={loadingData}
-                    onChangeEmployee={(id) => setPayrollEmployeeId(id)}
-                    onChangeMonth={(m) => setPayrollMonth(m)}
-                    onRefresh={refreshPayrollOnly}
-                  />
-                </>
-              )}
-            </main>
+            <PayrollPanel
+              role={effectiveRole}
+              employees={employees}
+              selectedEmployeeId={payrollEmployeeId}
+              month={payrollMonth}
+              preview={payroll}
+              loading={loadingData}
+              onChangeEmployee={(id) => setPayrollEmployeeId(id)}
+              onChangeMonth={(m) => setPayrollMonth(m)}
+              onRefresh={refreshPayrollOnly}
+            />
           </>
         )}
+      </main>
+    ) : null;
 
-        <footer className="footer-note">
-          دوام V2-002 — نموذج أولي تجريبي ببيانات اصطناعية فقط. التوقيتات بتوقيت UTC والمبالغ بالدينار العراقي (IQD).
-        </footer>
-      </div>
-    </>
+  return (
+    <AppShell
+      messages={messages}
+      locale={effectiveLocale}
+      themeMode={themeMode}
+      isOnline={isOnline}
+      sessionActor={authStatus === 'authenticated' ? sessionActor : null}
+      companyDisplayName={companyDisplayName}
+      branchDisplayName={bootstrap?.branch.name ?? null}
+      authBusy={authBusy}
+      workspaceSection={workspaceSection}
+      employeeSection={employeeSection}
+      onChangeLocale={handleChangeLocale}
+      onChangeThemeMode={handleChangeThemeMode}
+      onSelectWorkspaceSection={setWorkspaceSection}
+      onSelectEmployeeSection={setEmployeeSection}
+      onLogout={() => void handleLogout()}
+    >
+      {authStatus === 'checking' && (
+        <section className="card" aria-live="polite">
+          <div className="card-header">
+            <h2>{messages.checkingTitle}</h2>
+            <span className="pill warn">{messages.checkingBadge}</span>
+          </div>
+          <p className="muted">{messages.checkingBody}</p>
+        </section>
+      )}
+
+      {authStatus === 'unauthenticated' && (
+        <LoginForm
+          loading={authBusy}
+          isOnline={isOnline}
+          error={loginError}
+          notice={loginNotice}
+          messages={messages}
+          onSubmit={handleLogin}
+          onRetrySessionCheck={checkInitialSession}
+        />
+      )}
+
+      {authStatus === 'offline_logout_locked' && (
+        <section className="card" role="alert" aria-labelledby="offline-logout-title">
+          <div className="card-header">
+            <h2 id="offline-logout-title">{messages.offlineLockTitle}</h2>
+            <span className="pill err">
+              {logoutLockDurable ? messages.offlineLockDurableBadge : messages.offlineLockMemoryBadge}
+            </span>
+          </div>
+          <p>
+            {logoutLockDurable ? messages.offlineLockDurableBody : messages.offlineLockMemoryBody}
+          </p>
+          {offlineLogoutError && (
+            <div className="alert err">
+              <span>{offlineLogoutError}</span>
+            </div>
+          )}
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={authBusy || !isOnline}
+              onClick={() => void handleCompleteOfflineLogout()}
+            >
+              {authBusy ? messages.offlineLockBusyBtn : messages.offlineLockCompleteBtn}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {authStatus === 'authenticated' && sessionActor && effectiveRole && (
+        <>
+          {apiError && (
+            <div className="alert err" role="alert">
+              <div>
+                <strong>{messages.dataLoadErrorPrefix} </strong>
+                <span>{apiError}</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void loadProtectedData(sessionActor)}
+              >
+                {messages.retryBtn}
+              </button>
+            </div>
+          )}
+
+          {statusNotice && (
+            <div className="alert warn" role="status" aria-live="polite">
+              <span>{statusNotice}</span>
+            </div>
+          )}
+
+          {effectiveRole === 'admin' || effectiveRole === 'accountant' ? (
+            <Workspace
+              messages={messages}
+              role={effectiveRole}
+              section={workspaceSection}
+              hr={hr}
+              isOnline={isOnline}
+              onSelectSection={setWorkspaceSection}
+              legacyAttendancePanel={legacyAttendanceSection}
+            />
+          ) : effectiveRole === 'employee' && employeeSection === 'profile' ? (
+            <OwnEmployeeProfile
+              messages={messages}
+              profile={hr.ownProfile}
+              loading={hr.ownProfileLoading}
+              error={hr.ownProfileError}
+              connectivityLocked={hr.connectivityLocked}
+              isOnline={isOnline}
+              reconnecting={hr.reconnecting}
+              onRefresh={async () => {
+                await hr.loadOwnProfile();
+              }}
+              onReconnectVerify={async () => {
+                const ok = await hr.reconnectAndVerify();
+                if (ok) {
+                  await hr.loadOwnProfile();
+                }
+              }}
+            />
+          ) : (
+            legacyAttendanceSection
+          )}
+        </>
+      )}
+    </AppShell>
   );
 }
 

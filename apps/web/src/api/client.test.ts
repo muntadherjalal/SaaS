@@ -281,4 +281,68 @@ describe('HttpDawamApi (V2 Auth)', () => {
     expect(new Headers(logoutInit.headers).get('X-Dawam-CSRF')).toBe('csrf-active-1');
     expect(api.getLogoutCsrfToken()).toBeNull();
   });
+
+  it('sends session-bound X-Dawam-CSRF and canonical X-Dawam-HR-Context on HR GET and POST, fails closed without session, and clears on 409 SESSION_SCOPE_CHANGED', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            actor: { id: 'admin', role: 'admin', companyId: 'company-1' },
+            csrfToken: 'csrf-hr-1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'company-1',
+            displayName: 'Dawam Synthetic Co',
+            preferredLocale: 'ar',
+            accent: 'blue',
+            version: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: 'SESSION_SCOPE_CHANGED', message: 'Scope changed' },
+          }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const api = new HttpDawamApi('', fetchMock as unknown as typeof fetch);
+
+    // Fail closed before /me or login
+    await expect(api.requestHr('/api/v1/hr/company', { method: 'GET' })).rejects.toMatchObject({
+      status: 401,
+      code: 'AUTH_REQUIRED',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await api.me();
+    expect(api.getVerifiedActor()).toEqual({ id: 'admin', role: 'admin', companyId: 'company-1' });
+
+    await api.requestHr('/api/v1/hr/company', { method: 'GET' });
+    const [hrUrl, hrInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(hrUrl).toBe('/api/v1/hr/company');
+    expect(hrInit.credentials).toBe('same-origin');
+    expect(hrInit.cache).toBe('no-store');
+    const hrHeaders = new Headers(hrInit.headers);
+    expect(hrHeaders.get('X-Dawam-CSRF')).toBe('csrf-hr-1');
+    expect(hrHeaders.get('X-Dawam-HR-Context')).toBe('["admin","company-1","admin",null]');
+
+    await expect(
+      api.requestHr('/api/v1/hr/company/update', { method: 'POST', body: '{}' }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'SESSION_SCOPE_CHANGED',
+    });
+    expect(api.getCsrfToken()).toBeNull();
+    expect(api.getVerifiedActor()).toBeNull();
+  });
 });

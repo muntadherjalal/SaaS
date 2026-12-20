@@ -1,0 +1,319 @@
+import { ReactNode } from 'react';
+import { BootstrapActor, Role } from '../api/types';
+import { Locale, Messages } from './i18n';
+import { StatusPill } from './primitives';
+import { ThemeMode } from './theme';
+
+export type WorkspaceSection = 'overview' | 'people' | 'organization' | 'attendance' | 'company';
+export type EmployeeSection = 'attendance' | 'profile';
+
+export interface ShellProps {
+  messages: Messages;
+  locale: Locale;
+  themeMode: ThemeMode;
+  isOnline: boolean;
+  sessionActor: BootstrapActor | null;
+  companyDisplayName: string | null;
+  branchDisplayName: string | null;
+  authBusy: boolean;
+  workspaceSection: WorkspaceSection;
+  employeeSection: EmployeeSection;
+  onChangeLocale: (locale: Locale) => void;
+  onChangeThemeMode: (mode: ThemeMode) => void;
+  onSelectWorkspaceSection: (section: WorkspaceSection) => void;
+  onSelectEmployeeSection: (section: EmployeeSection) => void;
+  onLogout: () => void;
+  children: ReactNode;
+}
+
+export function roleLabel(role: Role, m: Messages): string {
+  switch (role) {
+    case 'admin':
+      return m.roleAdmin;
+    case 'accountant':
+      return m.roleAccountant;
+    case 'employee':
+      return m.roleEmployee;
+    case 'kiosk':
+      return m.roleKiosk;
+  }
+}
+
+function getWordmarkInitial(companyDisplayName: string | null, fallback: string): string {
+  const source = (companyDisplayName ?? fallback).trim();
+  const chars = [...source];
+  return chars[0] ?? 'د';
+}
+
+function PreferenceControls({
+  messages,
+  locale,
+  themeMode,
+  onChangeLocale,
+  onChangeThemeMode,
+}: {
+  messages: Messages;
+  locale: Locale;
+  themeMode: ThemeMode;
+  onChangeLocale: (locale: Locale) => void;
+  onChangeThemeMode: (mode: ThemeMode) => void;
+}) {
+  return (
+    <>
+      <label className="sr-only" htmlFor="dawam-locale-select">
+        {messages.localeLabel}
+      </label>
+      <select
+        id="dawam-locale-select"
+        aria-label={messages.localeLabel}
+        className="dawam-select-compact"
+        value={locale}
+        onChange={(e) => onChangeLocale(e.target.value as Locale)}
+      >
+        <option value="ar">{messages.localeAr}</option>
+        <option value="en">{messages.localeEn}</option>
+      </select>
+
+      <label className="sr-only" htmlFor="dawam-theme-select">
+        {messages.themeLabel}
+      </label>
+      <select
+        id="dawam-theme-select"
+        aria-label={messages.themeLabel}
+        className="dawam-select-compact"
+        value={themeMode}
+        onChange={(e) => onChangeThemeMode(e.target.value as ThemeMode)}
+      >
+        <option value="system">{messages.themeSystem}</option>
+        <option value="light">{messages.themeLight}</option>
+        <option value="dark">{messages.themeDark}</option>
+      </select>
+    </>
+  );
+}
+
+export function AppShell({
+  messages,
+  locale,
+  themeMode,
+  isOnline,
+  sessionActor,
+  companyDisplayName,
+  branchDisplayName,
+  authBusy,
+  workspaceSection,
+  employeeSection,
+  onChangeLocale,
+  onChangeThemeMode,
+  onSelectWorkspaceSection,
+  onSelectEmployeeSection,
+  onLogout,
+  children,
+}: ShellProps) {
+  const role = sessionActor?.role ?? null;
+  const isWorkspaceRole = role === 'admin' || role === 'accountant';
+  const brandTitle = companyDisplayName
+    ? `${messages.appWordmark} — ${companyDisplayName}`
+    : messages.appWordmark;
+  const avatarInitial = getWordmarkInitial(companyDisplayName, messages.appWordmark);
+
+  const ribbon = (
+    <div className="demo-ribbon" role="banner">
+      <span>
+        <strong>{messages.demoRibbonBadge}</strong> — {messages.demoRibbonNotice}
+      </span>
+      <span>
+        {sessionActor
+          ? `${messages.authenticatedSessionLabel}: ${sessionActor.id} · ${sessionActor.companyId}`
+          : messages.unauthenticatedLabel}
+      </span>
+    </div>
+  );
+
+  const utilityBar = (
+    <header className="dawam-utility-bar glass-surface">
+      <div className="status-bar">
+        <StatusPill variant={isOnline ? 'ok' : 'warn'}>
+          {isOnline ? messages.onlineStatus : messages.offlineStatus}
+        </StatusPill>
+        {sessionActor && (
+          <StatusPill variant="ok">
+            {`${messages.verifiedSessionPrefix} (${sessionActor.role})`}
+          </StatusPill>
+        )}
+      </div>
+      <div className="dawam-utility-controls">
+        <PreferenceControls
+          messages={messages}
+          locale={locale}
+          themeMode={themeMode}
+          onChangeLocale={onChangeLocale}
+          onChangeThemeMode={onChangeThemeMode}
+        />
+        {sessionActor && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={authBusy}
+            onClick={onLogout}
+          >
+            {authBusy ? messages.logoutBusy : messages.logoutAction}
+          </button>
+        )}
+      </div>
+    </header>
+  );
+
+  const footer = <footer className="footer-note">{messages.footerNote}</footer>;
+
+  if (isWorkspaceRole && sessionActor) {
+    const navItems: Array<{ id: WorkspaceSection; label: string }> = [
+      { id: 'overview', label: messages.navOverview },
+      { id: 'people', label: messages.navPeople },
+      { id: 'organization', label: messages.navOrganization },
+      { id: 'attendance', label: messages.navAttendance },
+      { id: 'company', label: messages.navCompany },
+    ];
+
+    return (
+      <>
+        {ribbon}
+        <div className="dawam-workspace" data-shell="workspace">
+          <aside className="dawam-sidebar glass-surface" aria-label={messages.navWorkspaceLabel}>
+            <div className="dawam-brand-mark">
+              <div className="dawam-brand-avatar" aria-hidden="true">
+                {avatarInitial}
+              </div>
+              <div className="dawam-brand-text">
+                <h1>{brandTitle}</h1>
+                <p>{`${branchDisplayName ?? messages.defaultBranchFallback} · ${roleLabel(sessionActor.role, messages)}`}</p>
+              </div>
+            </div>
+
+            <nav aria-label={messages.navWorkspaceLabel}>
+              <ul className="dawam-nav-list">
+                {navItems.map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      className="dawam-nav-btn"
+                      aria-current={workspaceSection === item.id ? 'page' : undefined}
+                      onClick={() => onSelectWorkspaceSection(item.id)}
+                    >
+                      <span>{item.label}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </nav>
+
+            <div className="dawam-nav-future" aria-label={messages.navFutureGroupTitle}>
+              <p className="dawam-nav-future-title">{messages.navFutureGroupTitle}</p>
+              {[
+                messages.navFutureLeave,
+                messages.navFutureScheduling,
+                messages.navFutureRules,
+                messages.navFutureReports,
+              ].map((label) => (
+                <div key={label} className="dawam-future-item" aria-disabled="true">
+                  <span>{label}</span>
+                  <span>{messages.futureNotAvailableBadge}</span>
+                </div>
+              ))}
+            </div>
+          </aside>
+
+          <div className="dawam-main-col">
+            {utilityBar}
+            {children}
+            {footer}
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  // Focused shell for Employee, Kiosk, and Unauthenticated / Checking / Locked states
+  return (
+    <>
+      {ribbon}
+      <div
+        className="dawam-focused-shell"
+        data-shell={role ?? 'auth'}
+      >
+        <header className="topbar glass-surface">
+          <div className="dawam-brand-mark" style={{ borderBlockEnd: 'none', paddingBlockEnd: 0 }}>
+            <div className="dawam-brand-avatar" aria-hidden="true">
+              {avatarInitial}
+            </div>
+            <div className="dawam-brand-text">
+              <h1>{brandTitle}</h1>
+              <p>
+                {sessionActor
+                  ? `${branchDisplayName ?? messages.defaultBranchFallback} · ${roleLabel(sessionActor.role, messages)}`
+                  : messages.appSubtitleUnauth}
+              </p>
+              <div className="status-bar" style={{ marginBlockStart: '0.5rem' }}>
+                <StatusPill variant={isOnline ? 'ok' : 'warn'}>
+                  {isOnline ? messages.onlineStatus : messages.offlineStatus}
+                </StatusPill>
+                {sessionActor && (
+                  <StatusPill variant="ok">
+                    {`${messages.verifiedSessionPrefix} (${sessionActor.role})`}
+                  </StatusPill>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="dawam-utility-controls" style={{ justifyContent: 'flex-end' }}>
+            <PreferenceControls
+              messages={messages}
+              locale={locale}
+              themeMode={themeMode}
+              onChangeLocale={onChangeLocale}
+              onChangeThemeMode={onChangeThemeMode}
+            />
+            {sessionActor && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={authBusy}
+                onClick={onLogout}
+              >
+                {authBusy ? messages.logoutBusy : messages.logoutAction}
+              </button>
+            )}
+          </div>
+        </header>
+
+        {role === 'employee' && sessionActor && (
+          <nav
+            className="dawam-employee-tabs glass-surface"
+            aria-label={messages.navEmployeeLabel}
+          >
+            <button
+              type="button"
+              className="dawam-tab-btn"
+              aria-current={employeeSection === 'attendance' ? 'page' : undefined}
+              onClick={() => onSelectEmployeeSection('attendance')}
+            >
+              {messages.navAttendance}
+            </button>
+            <button
+              type="button"
+              className="dawam-tab-btn"
+              aria-current={employeeSection === 'profile' ? 'page' : undefined}
+              onClick={() => onSelectEmployeeSection('profile')}
+            >
+              {messages.navMyProfile}
+            </button>
+          </nav>
+        )}
+
+        {children}
+        {footer}
+      </div>
+    </>
+  );
+}

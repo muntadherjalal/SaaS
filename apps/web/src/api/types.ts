@@ -114,6 +114,47 @@ export interface DawamApi {
   clearSession?(): void;
   advanceSessionGeneration?(options?: { preserveCsrf?: 'none' | 'logout' | 'active' }): number;
   getSessionGeneration?(): number;
+  getVerifiedActor?(): BootstrapActor | null;
+  requestHr?<T>(path: string, init?: RequestInit): Promise<T>;
+}
+
+export function normalizeActor(actor: BootstrapActor): BootstrapActor {
+  const normalized: BootstrapActor = {
+    id: actor.id,
+    role: actor.role,
+    companyId: actor.companyId,
+  };
+  if (actor.employeeId !== undefined && actor.employeeId !== null) {
+    normalized.employeeId = actor.employeeId;
+  }
+  return normalized;
+}
+
+export function isSameActorTuple(
+  a: BootstrapActor | null | undefined,
+  b: BootstrapActor | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.companyId === b.companyId &&
+    a.role === b.role &&
+    (a.employeeId ?? null) === (b.employeeId ?? null)
+  );
+}
+
+/**
+ * Canonical ASCII-only actor context binding header for V4 HR routes.
+ * Exact format: JSON.stringify([encodeURIComponent(id), encodeURIComponent(companyId), role, employeeId == null ? null : encodeURIComponent(employeeId)])
+ */
+export function buildHrContextHeader(actor: BootstrapActor): string {
+  const tuple: [string, string, Role, string | null] = [
+    encodeURIComponent(actor.id),
+    encodeURIComponent(actor.companyId),
+    actor.role,
+    actor.employeeId == null ? null : encodeURIComponent(actor.employeeId),
+  ];
+  return JSON.stringify(tuple);
 }
 
 export function isDemoActor(value: unknown): value is DemoActor {

@@ -1,4 +1,6 @@
 import { FormEvent, useState } from 'react';
+import { MESSAGES, Messages } from '../ui/i18n';
+import { StatusPill } from '../ui/primitives';
 
 export type LoginErrorKind = 'invalid' | 'locked' | 'network' | 'offline_cold_load' | 'session_expired';
 
@@ -12,6 +14,7 @@ interface LoginFormProps {
   isOnline: boolean;
   error: LoginErrorState | null;
   notice?: string | null;
+  messages?: Messages;
   onSubmit: (username: string, password: string) => Promise<void>;
   onRetrySessionCheck?: () => Promise<void>;
 }
@@ -21,6 +24,7 @@ export function LoginForm({
   isOnline,
   error,
   notice,
+  messages = MESSAGES.ar,
   onSubmit,
   onRetrySessionCheck,
 }: LoginFormProps) {
@@ -33,7 +37,7 @@ export function LoginForm({
     setValidationError(null);
     const trimmedUser = username.trim();
     if (!trimmedUser || !password) {
-      setValidationError('يرجى إدخال اسم المستخدم وكلمة المرور.');
+      setValidationError(messages.loginValidationRequired);
       return;
     }
     await onSubmit(trimmedUser, password);
@@ -44,17 +48,19 @@ export function LoginForm({
     : error;
 
   return (
-    <section className="card" aria-labelledby="login-title" style={{ maxWidth: '480px', margin: '1rem auto', width: '100%' }}>
+    <section
+      className="card"
+      aria-labelledby="login-title"
+      style={{ maxWidth: '480px', marginInline: 'auto', marginBlock: '1rem', width: '100%' }}
+    >
       <div className="card-header">
-        <h2 id="login-title">تسجيل الدخول إلى دوام</h2>
-        <span className={`pill ${isOnline ? 'ok' : 'warn'}`}>
-          {isOnline ? 'الشبكة متصلة' : 'غير متصل بالشبكة'}
-        </span>
+        <h2 id="login-title">{messages.loginTitle}</h2>
+        <StatusPill variant={isOnline ? 'ok' : 'warn'}>
+          {isOnline ? messages.onlineStatus : messages.offlineStatus}
+        </StatusPill>
       </div>
 
-      <p className="muted">
-        بيئة تجريبية محلية ببيانات اصطناعية فقط. يجب التحقق من الجلسة عبر الخادم قبل عرض أي بيانات محمية أو تسجيل الحضور.
-      </p>
+      <p className="muted">{messages.loginIntro}</p>
 
       {notice && (
         <div className="alert warn" role="status" aria-live="polite">
@@ -64,9 +70,9 @@ export function LoginForm({
 
       {!isOnline && (
         <div className="alert err" role="alert">
-          <div>
-            <strong>وضع عدم الاتصال: </strong>
-            <span>يتعذر تسجيل الدخول أو بدء جلسة جديدة بدون اتصال بالخادم (فشل مغلق).</span>
+          <div className="alert-body">
+            <strong>{messages.loginOfflinePrefix} </strong>
+            <span>{messages.loginOfflineBody}</span>
           </div>
           {onRetrySessionCheck && (
             <button
@@ -75,7 +81,7 @@ export function LoginForm({
               disabled={loading}
               onClick={() => void onRetrySessionCheck()}
             >
-              إعادة فحص الجلسة
+              {messages.loginRetryCheckBtn}
             </button>
           )}
         </div>
@@ -87,15 +93,15 @@ export function LoginForm({
           role="alert"
           data-error-kind={displayError.kind}
         >
-          <div>
+          <div className="alert-body">
             <strong>
               {displayError.kind === 'locked'
-                ? 'الحساب مقيد مؤقتاً: '
+                ? `${messages.loginErrLockedPrefix} `
                 : displayError.kind === 'network' || displayError.kind === 'offline_cold_load'
-                  ? 'تعذر الاتصال بالخادم: '
+                  ? `${messages.loginErrNetworkPrefix} `
                   : displayError.kind === 'session_expired'
-                    ? 'انتهت الجلسة: '
-                    : 'فشل تسجيل الدخول: '}
+                    ? `${messages.loginErrSessionExpiredPrefix} `
+                    : `${messages.loginErrInvalidPrefix} `}
             </strong>
             <span>{displayError.message}</span>
           </div>
@@ -104,7 +110,7 @@ export function LoginForm({
 
       <form onSubmit={(e) => void handleSubmit(e)} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
         <div className="field">
-          <label htmlFor="login-username">اسم المستخدم</label>
+          <label htmlFor="login-username">{messages.loginUsernameLabel}</label>
           <input
             id="login-username"
             name="username"
@@ -114,12 +120,12 @@ export function LoginForm({
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             disabled={loading}
-            placeholder="مثال: employee-1"
+            placeholder={messages.loginUsernamePlaceholder}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="login-password">كلمة المرور</label>
+          <label htmlFor="login-password">{messages.loginPasswordLabel}</label>
           <input
             id="login-password"
             name="password"
@@ -139,7 +145,7 @@ export function LoginForm({
             disabled={loading || !isOnline}
             style={{ width: '100%' }}
           >
-            {loading ? 'جاري تسجيل الدخول...' : 'تسجيل الدخول'}
+            {loading ? messages.loginSubmitBusy : messages.loginSubmitBtn}
           </button>
         </div>
       </form>

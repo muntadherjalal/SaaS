@@ -1,0 +1,535 @@
+/**
+ * Dawam Adaptive Glass Design System — v0.2 token baseline
+ * Semantic CSS custom properties with Light/Dark modes, 4 approved company accents,
+ * solid fallbacks for dense data/reduced-transparency/unsupported backdrop-filter,
+ * logical RTL/LTR properties, and prefers-reduced-motion compliance.
+ */
+
+:root,
+[data-theme='light'] {
+  /* Palette tokens (v0.2 light baseline) */
+  --canvas: #edf1f8;
+  --surface: #ffffff;
+  --surface-alt: #f5f7fc;
+  --panel: rgba(255, 255, 255, 0.88);
+  --glass: rgba(248, 250, 255, 0.68);
+  --glass-border: rgba(255, 255, 255, 0.72);
+  --text: #172033;
+  --muted: #536278;
+  --divider: #dce4f1;
+
+  /* Default company accent: blue */
+  --accent: #3159d9;
+  --accent-hover: #2546b5;
+  --on-accent: #ffffff;
+  --accent-soft: #e8edff;
+
+  /* Semantic status tokens (never overridden by company accent) */
+  --success: #116443;
+  --success-bg: #e6f5ed;
+  --success-border: #a7dec2;
+  --warning: #854900;
+  --warning-bg: #fff3d9;
+  --warning-border: #f0cc8c;
+  --error: #a52232;
+  --error-bg: #fdecef;
+  --error-border: #f2b7c0;
+
+  /* Action secondary accent (for OUT punch distinction) */
+  --action-alt: #b45309;
+  --action-alt-hover: #92400e;
+  --on-action-alt: #ffffff;
+
+  /* Legacy alias mappings so V2 components inherit Adaptive Glass seamlessly */
+  --bg: var(--canvas);
+  --ink: var(--text);
+  --border: var(--divider);
+  --brand: var(--accent);
+  --brand-strong: var(--accent-hover);
+  --ok-bg: var(--success-bg);
+  --ok-ink: var(--success);
+  --warn-bg: var(--warning-bg);
+  --warn-ink: var(--warning);
+  --err-bg: var(--error-bg);
+  --err-ink: var(--error);
+
+  /* Spacing scale: 4 / 8 / 12 / 16 / 24 / 32 / 48 / 64 px */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+
+  /* Radii & blur */
+  --radius-sm: 8px;
+  --radius-control: 11px;
+  --radius: 18px;
+  --radius-panel: 18px;
+  --radius-shell: 24px;
+  --blur-glass: 18px;
+  --focus-ring: 3px;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 3px rgba(23, 32, 51, 0.06);
+  --shadow: 0 8px 24px rgba(23, 32, 51, 0.07);
+  --shadow-glass: 0 10px 30px rgba(23, 32, 51, 0.08);
+  --ribbon-bg: #172033;
+  --ribbon-text: #f1f5fc;
+  --ribbon-strong: #ffd387;
+
+  /* Typography (local readable system fallbacks; no external CDN) */
+  --font-sans: 'Segoe UI', Tahoma, Arial, system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Shell dimensions */
+  --sidebar-width: 242px;
+  --shell-gap: 20px;
+}
+
+[data-theme='dark'] {
+  --canvas: #141c2b;
+  --surface: #1c2637;
+  --surface-alt: #222e42;
+  --panel: #1c2637ef;
+  --glass: #202b40b8;
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --text: #f1f5fc;
+  --muted: #aab8cc;
+  --divider: #344158;
+
+  /* Default company accent: blue (dark) */
+  --accent: #83a5ff;
+  --accent-hover: #9bb7ff;
+  --on-accent: #101b32;
+  --accent-soft: #2c3d67;
+
+  /* Semantic status tokens (dark) */
+  --success: #8ee3b2;
+  --success-bg: #183b31;
+  --success-border: #2a5f4d;
+  --warning: #ffd387;
+  --warning-bg: #3a2d1b;
+  --warning-border: #6b502a;
+  --error: #ffadb8;
+  --error-bg: #452632;
+  --error-border: #783b4e;
+
+  --action-alt: #ffc181;
+  --action-alt-hover: #ffd1a1;
+  --on-action-alt: #101b32;
+
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  --shadow-glass: 0 12px 32px rgba(0, 0, 0, 0.38);
+  --ribbon-bg: #0c121e;
+  --ribbon-text: #f1f5fc;
+  --ribbon-strong: #ffd387;
+}
+
+/* Approved Company Accent Presets (Light) */
+[data-theme='light'][data-accent='blue'],
+:root[data-accent='blue'] {
+  --accent: #3159d9;
+  --accent-hover: #2546b5;
+  --on-accent: #ffffff;
+  --accent-soft: #e8edff;
+}
+
+[data-theme='light'][data-accent='teal'],
+:root[data-accent='teal'] {
+  --accent: #087d69;
+  --accent-hover: #066353;
+  --on-accent: #ffffff;
+  --accent-soft: #e3f5f1;
+}
+
+[data-theme='light'][data-accent='purple'],
+:root[data-accent='purple'] {
+  --accent: #7045b7;
+  --accent-hover: #5b3599;
+  --on-accent: #ffffff;
+  --accent-soft: #efe8fb;
+}
+
+[data-theme='light'][data-accent='amber'],
+:root[data-accent='amber'] {
+  --accent: #b45309;
+  --accent-hover: #92400e;
+  --on-accent: #ffffff;
+  --accent-soft: #fdf0e2;
+}
+
+/* Approved Company Accent Presets (Dark) */
+[data-theme='dark'][data-accent='blue'] {
+  --accent: #83a5ff;
+  --accent-hover: #9bb7ff;
+  --on-accent: #101b32;
+  --accent-soft: #2c3d67;
+}
+
+[data-theme='dark'][data-accent='teal'] {
+  --accent: #72d3bd;
+  --accent-hover: #8ce0cc;
+  --on-accent: #101b32;
+  --accent-soft: #1d3c3a;
+}
+
+[data-theme='dark'][data-accent='purple'] {
+  --accent: #d9b6ff;
+  --accent-hover: #e4c9ff;
+  --on-accent: #101b32;
+  --accent-soft: #372b52;
+}
+
+[data-theme='dark'][data-accent='amber'] {
+  --accent: #ffc181;
+  --accent-hover: #ffd1a1;
+  --on-accent: #101b32;
+  --accent-soft: #47311e;
+}
+
+/* Glass material with solid fallback */
+.glass-surface {
+  background: var(--glass);
+  border: 1px solid var(--divider);
+  box-shadow: var(--shadow-glass);
+  backdrop-filter: blur(var(--blur-glass));
+  -webkit-backdrop-filter: blur(var(--blur-glass));
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass-surface {
+    background: var(--surface);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass-surface {
+    background: var(--surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Tabular digits for amounts, timestamps, counts, and versions */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Adaptive Glass Workspace Shell Layout */
+.dawam-workspace {
+  max-width: 1380px;
+  margin-inline: auto;
+  padding: var(--shell-gap);
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  gap: var(--shell-gap);
+  align-items: start;
+}
+
+.dawam-sidebar {
+  position: sticky;
+  inset-block-start: var(--space-4);
+  border-radius: var(--radius-shell);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.dawam-brand-mark {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding-block-end: var(--space-3);
+  border-block-end: 1px solid var(--divider);
+}
+
+.dawam-brand-avatar {
+  inline-size: 40px;
+  block-size: 40px;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 800;
+  font-size: 1.05rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.dawam-brand-text {
+  min-inline-size: 0;
+}
+
+.dawam-brand-text h1 {
+  margin: 0;
+  font-size: 1.15rem;
+  line-height: 1.25;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dawam-brand-text p {
+  margin: 0.15rem 0 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.dawam-nav-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.dawam-nav-btn {
+  inline-size: 100%;
+  min-block-size: 44px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.92rem;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.dawam-nav-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.dawam-nav-btn[aria-current='page'] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.dawam-nav-btn:focus-visible {
+  outline: var(--focus-ring) solid var(--accent);
+  outline-offset: 2px;
+}
+
+.dawam-nav-future {
+  padding-block-start: var(--space-3);
+  border-block-start: 1px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dawam-nav-future-title {
+  margin: 0;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.dawam-future-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+  color: var(--muted);
+  background: var(--surface-alt);
+  border: 1px dashed var(--divider);
+}
+
+.dawam-main-col {
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.dawam-utility-bar {
+  border-radius: var(--radius-panel);
+  padding: var(--space-3) var(--space-4);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.dawam-utility-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.dawam-select-compact {
+  min-block-size: 38px;
+  padding: 0.35rem 0.65rem;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.85rem;
+}
+
+.dawam-select-compact:focus-visible {
+  outline: var(--focus-ring) solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Employee & Kiosk focused shells */
+.dawam-focused-shell {
+  max-width: 1120px;
+  margin-inline: auto;
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.dawam-employee-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-panel);
+}
+
+.dawam-tab-btn {
+  min-block-size: 44px;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dawam-tab-btn[aria-selected='true'],
+.dawam-tab-btn[aria-current='page'] {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+
+.dawam-tab-btn:focus-visible {
+  outline: var(--focus-ring) solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Modal overlay and dialog */
+.dawam-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(16, 27, 50, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+}
+
+.dawam-modal-dialog {
+  inline-size: min(560px, 100%);
+  max-block-size: 90vh;
+  overflow-y: auto;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-glass);
+  padding: var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.dawam-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-block-end: var(--space-3);
+  border-block-end: 1px solid var(--divider);
+}
+
+.dawam-modal-header h2 {
+  margin: 0;
+  font-size: 1.15rem;
+  color: var(--text);
+}
+
+/* Status glyph ensures color is never the sole indicator */
+.status-glyph {
+  font-size: 0.85em;
+  line-height: 1;
+}
+
+/* Responsive Breakpoints (1440 / 1024 / 760 / 390 / 320 px) */
+@media (max-width: 1100px) {
+  :root {
+    --sidebar-width: 200px;
+    --shell-gap: 16px;
+  }
+}
+
+@media (max-width: 760px) {
+  .dawam-workspace {
+    grid-template-columns: 1fr;
+    padding: var(--space-3);
+    gap: var(--space-3);
+  }
+
+  .dawam-sidebar {
+    position: static;
+    border-radius: var(--radius-panel);
+    padding: var(--space-3);
+  }
+
+  .dawam-nav-list {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .dawam-nav-btn {
+    inline-size: auto;
+    flex: 1 1 auto;
+  }
+
+  .dawam-nav-future {
+    display: none;
+  }
+
+  .dawam-focused-shell {
+    padding: var(--space-3);
+  }
+}
