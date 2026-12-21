@@ -136,9 +136,11 @@ test('each legacy route requires distinct current CSRF and canonical context bef
   const auth = new AuthService(accounts);
   const app = createApp(attendance, accounts, { auth });
   t.after(() => app.close());
-  const authenticate = t.mock.method(auth, 'authenticate');
+  const inspect = t.mock.method(auth, 'inspectSession');
   const touch = t.mock.method(accounts, 'touchSession');
   const employees = t.mock.method(attendance, 'listEmployees');
+  const lookup = t.mock.method(attendance, 'findEmployee');
+  const payroll = t.mock.method(attendance, 'listPayrollEvents');
   const events = t.mock.method(attendance, 'listEvents');
   const writes = t.mock.method(attendance, 'capture');
   const first = hrHeaders(await signIn(app, 'employee-1'));
@@ -147,12 +149,12 @@ test('each legacy route requires distinct current CSRF and canonical context bef
 
   for (const route of legacyRoutes) {
     const reject = async (headers: Record<string, string | string[]>, status: number, code: string) => {
-      const previous = authenticate.mock.callCount();
+      const previous = inspect.mock.callCount();
       const response = await app.inject({ ...route, headers });
       assert.equal(response.statusCode, status, route.url);
       assert.equal(response.json().error.code, code, route.url);
       assert.equal(response.headers['cache-control'], 'no-store');
-      assert.equal(authenticate.mock.callCount() - previous, 1, route.url);
+      assert.equal(inspect.mock.callCount() - previous, 1, route.url);
     };
     const previousTouches = touch.mock.callCount();
     await reject({ ...base, 'x-dawam-hr-context': context }, 403, 'CSRF_INVALID');
@@ -165,7 +167,10 @@ test('each legacy route requires distinct current CSRF and canonical context bef
       await reject({ ...base, 'x-dawam-csrf': csrf, 'x-dawam-hr-context': value }, 400, 'INVALID_REQUEST');
     }
     await reject({ ...first, 'x-dawam-hr-context': other['x-dawam-hr-context'] }, 409, 'SESSION_SCOPE_CHANGED');
+    assert.equal(touch.mock.callCount(), previousTouches, route.url);
   }
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.equal(payroll.mock.callCount(), 0);
   assert.equal(employees.mock.callCount(), 0);
   assert.equal(events.mock.callCount(), 0);
   assert.equal(writes.mock.callCount(), 0);
@@ -238,7 +243,9 @@ test('legacy proof binds the principal returned by authentication and retains ro
     return session && { ...session, principal: { ...session.principal, role: 'accountant' as const } };
   });
   for (const route of legacyRoutes) {
-    const response = await app.inject({ ...route, headers: admin });
+    const response = route.method === 'POST'
+      ? await app.inject({ ...route, headers: kiosk, payload: punch({ source: 'KIOSK', verification: 'DEMO_PIN' }) })
+      : await app.inject({ ...route, headers: admin });
     assert.equal(response.statusCode, 409, route.url);
     assert.equal(response.json().error.code, 'SESSION_SCOPE_CHANGED');
   }
@@ -353,6 +360,44 @@ test('username rate limit normalizes input, resets on success and expires withou
   assert.equal((await attemptLogin(app, 'employee-1')).statusCode, 200);
 });
 
+test('malformed legacy requests are denied in role and validation order without renewing idle time', async (t) => {
+  const accounts = new MemoryAuthRepository();
+  const app = createApp(new MemoryRepository(), accounts);
+  t.after(() => app.close());
+  const admin = hrHeaders(await signIn(app, 'admin'));
+  const kiosk = hrHeaders(await signIn(app, 'kiosk'));
+  const employee = hrHeaders(await signIn(app, 'employee-1'));
+  const refresh = t.mock.method(accounts, 'touchSession');
+  for (const [request, status] of [
+    [{ method: 'POST', url: eventsUrl, headers: { ...admin, 'content-type': 'application/json' }, payload: '{' }, 403],
+    [{ method: 'GET', url: api + '/payroll/preview?month=bad', headers: kiosk }, 403],
+    [{ method: 'GET', url: api + '/payroll/preview?month=bad', headers: admin }, 400],
+    [{ method: 'POST', url: eventsUrl, headers: employee, payload: punch({ occurredAt: 'invalid' }) }, 400],
+  ] as const) {
+    assert.equal((await app.inject(request)).statusCode, status);
+  }
+  assert.equal(refresh.mock.callCount(), 0);
+});
+
+test('expired logout clears the cookie without clearing an active session on invalid proof', async (t) => {
+  let now = 0;
+  const accounts = new MemoryAuthRepository(() => now);
+  const app = createApp(new MemoryRepository(), accounts);
+  t.after(() => app.close());
+  const session = await signIn(app, 'employee-1');
+  const logout = (csrf: string) => app.inject({
+    method: 'POST', url: logoutUrl,
+    headers: { host, origin, cookie: session.cookie, 'x-dawam-csrf': csrf },
+  });
+  const rejected = await logout('invalid');
+  assert.equal(rejected.statusCode, 403);
+  assert.equal(rejected.headers['set-cookie'], undefined);
+  now = 30 * 60_000;
+  const expired = await logout(session.csrf);
+  assert.equal(expired.statusCode, 401);
+  assert.equal(expired.headers['set-cookie'], 'dawam_v4_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/');
+});
+
 test('login IP budget ignores forwarding headers and limits admitted attempts', async (t) => {
   const repository = new MemoryAuthRepository();
   const auth = new AuthService(repository, new LoginLimits(), async () => false);
@@ -367,32 +412,29 @@ test('login IP budget ignores forwarding headers and limits admitted attempts', 
   }
 });
 
-test('account reservations survive resets and rollover, and pending buckets cannot be evicted', () => {
+test('login budgets isolate IPs, retain pending work, and make room for new clients', () => {
   let now = 0;
-  const limits = new LoginLimits(() => now, 1, 1);
-  const reserve = () => limits.reserve('employee-1', 'ip');
-  for (let index = 0; index < 3; index++) reserve()!('invalid');
-  const success = reserve()!;
-  const pending = reserve()!;
-  assert.equal(reserve(), undefined);
-  success('success');
-  for (let index = 0; index < 4; index++) reserve()!('invalid');
-  assert.equal(reserve(), undefined);
+  const limits = new LoginLimits(() => now, 2);
+  for (let index = 0; index < 5; index++) limits.reserve('employee-1', 'client-a')!('invalid');
+  assert.equal(limits.reserve('employee-1', 'client-a'), undefined);
+  const pending = limits.reserve('employee-1', 'client-b')!;
+  limits.reserve('employee-2', 'client-c')!('success');
+  limits.reserve('employee-2', 'client-b')!('success');
   now = 15 * 60_000;
-  assert.equal(limits.reserve('employee-2', 'ip'), undefined);
-  for (let index = 0; index < 4; index++) reserve()!('invalid');
-  assert.equal(reserve(), undefined);
+  for (let index = 0; index < 29; index++) limits.reserve('attempt-' + index, 'client-b')!('invalid');
+  assert.equal(limits.reserve('employee-1', 'client-b'), undefined);
   pending('invalid');
-  reserve()!('invalid');
-  assert.equal(reserve(), undefined);
+  assert.equal(limits.reserve('employee-1', 'client-b'), undefined);
   now += 15 * 60_000;
-  assert.ok(limits.reserve('employee-2', 'new-ip'));
+  limits.reserve('employee-1', 'client-b')!('success');
 });
 
-test('KDF admission rejects a third login immediately and releases capacity even on exceptions', async (t) => {
+test('KDF admission isolates concurrent clients and releases capacity even on exceptions', async (t) => {
   const repo = new MemoryAuthRepository();
   let entered!: () => void;
   let release!: () => void;
+  let enterOther!: () => void;
+  const otherEntered = new Promise<void>((resolve) => { enterOther = resolve; });
   const bothEntered = new Promise<void>((resolve) => { entered = resolve; });
   const released = new Promise<void>((resolve) => { release = resolve; });
   let active = 0;
@@ -401,6 +443,7 @@ test('KDF admission rejects a third login immediately and releases capacity even
     active++;
     calls++;
     if (active === 2) entered();
+    if (active === 3) enterOther();
     try {
       await released;
       throw new Error('synthetic private KDF failure');
@@ -415,13 +458,18 @@ test('KDF admission rejects a third login immediately and releases capacity even
   await bothEntered;
   assert.equal((await attemptLogin(app, 'employee-3')).statusCode, 429);
   assert.equal(calls, 2);
+  const other = app.inject({
+    method: 'POST', url: loginUrl, headers: { host, origin }, remoteAddress: '192.0.2.8',
+    payload: { username: 'employee-3', password: testPassword },
+  });
+  await otherEntered;
   release();
-  for (const result of await Promise.all([first, second])) {
+  for (const result of await Promise.all([first, second, other])) {
     assert.equal(result.statusCode, 500);
     assert.doesNotMatch(result.body, /synthetic private/);
   }
   assert.equal((await attemptLogin(app, 'employee-3')).statusCode, 500);
-  assert.equal(calls, 3);
+  assert.equal(calls, 4);
 });
 
 test('startup configuration rejects legacy and production settings and sanitizes invalid database URLs', async () => {
@@ -486,21 +534,6 @@ test('repository outages neither reveal database values nor report successful re
     assert.doesNotMatch(response.body, /postgresql|synthetic:secret/);
   }
   assert.equal((await app.inject({ url: meUrl, headers: { host, cookie } })).statusCode, 200);
-});
-
-test('IP limit retains outstanding work across rollover and releases aged entries on completion', () => {
-  let now = 0;
-  const limits = new LoginLimits(() => now, 100, 1);
-  const prior = limits.reserve('prior', 'ip')!;
-  now = 15 * 60_000;
-  assert.equal(limits.reserve('another', 'another-ip'), undefined);
-  for (let index = 0; index < 29; index++) limits.reserve('attempt-' + index, 'ip')!('invalid');
-  assert.equal(limits.reserve('one-too-many', 'ip'), undefined);
-  prior('success');
-  limits.reserve('last', 'ip')!('invalid');
-  assert.equal(limits.reserve('over-limit', 'ip'), undefined);
-  now += 15 * 60_000;
-  assert.ok(limits.reserve('another', 'another-ip'));
 });
 
 test('disabling a user invalidates its existing sessions after re-enablement', async (t) => {

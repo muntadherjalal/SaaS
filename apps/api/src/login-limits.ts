@@ -1,77 +1,63 @@
-type UsernameWindow = { until: number; failures: number; pending: number };
-type IpWindow = { until: number; attempts: number; pending: number; carried: number };
+type AccountWindow = { failures: number; pending: number };
+type ClientWindow = { until: number; attempts: number; pending: number; accounts: Map<string, AccountWindow> };
 type LoginOutcome = 'invalid' | 'success' | 'error';
 
 const windowMs = 15 * 60_000;
 
 export class LoginLimits {
-  private readonly usernames = new Map<string, UsernameWindow>();
-  private readonly ips = new Map<string, IpWindow>();
+  private readonly clients = new Map<string, ClientWindow>();
   private readonly now: () => number;
-  private readonly usernameCapacity: number;
-  private readonly ipCapacity: number;
+  private readonly clientCapacity: number;
   private active = 0;
 
-  constructor(now = () => performance.now(), usernameCapacity = 1024, ipCapacity = 64) {
+  constructor(now = () => performance.now(), clientCapacity = 256) {
     this.now = now;
-    this.usernameCapacity = usernameCapacity;
-    this.ipCapacity = ipCapacity;
+    this.clientCapacity = clientCapacity;
   }
 
   reserve(username: string, ip: string): ((outcome: LoginOutcome) => void) | undefined {
-    if (this.active >= 2) return undefined;
+    // Bound process-wide work while leaving room for clients outside a saturated IP.
+    if (this.active >= 16) return undefined;
     const now = this.now();
-    let account = this.usernames.get(username);
-    let client = this.ips.get(ip);
-    if (account && now >= account.until) {
-      account.until = now + windowMs;
-      account.failures = 0;
-    }
-    if (client && now >= client.until) {
-      client.until = now + windowMs;
-      client.attempts = 0;
-      client.carried = client.pending;
-    }
-    if ((account && account.failures + account.pending >= 5) || (client && client.attempts + client.carried >= 30)) {
-      return undefined;
-    }
-    if (!account && this.usernames.size >= this.usernameCapacity) {
-      for (const [key, bucket] of this.usernames) {
-        if (now >= bucket.until && bucket.pending === 0) this.usernames.delete(key);
-      }
-      if (this.usernames.size >= this.usernameCapacity) return undefined;
-    }
-    if (!client && this.ips.size >= this.ipCapacity) {
-      for (const [key, bucket] of this.ips) {
-        if (now >= bucket.until && bucket.pending === 0) this.ips.delete(key);
-      }
-      if (this.ips.size >= this.ipCapacity) return undefined;
-    }
-
-    if (!account) {
-      account = { until: now + windowMs, failures: 0, pending: 0 };
-      this.usernames.set(username, account);
-    }
+    let client = this.clients.get(ip);
     if (!client) {
-      client = { until: now + windowMs, attempts: 0, pending: 0, carried: 0 };
-      this.ips.set(ip, client);
+      if (this.clients.size >= this.clientCapacity) {
+        // A full tracking table must not globally reject new IPs. Keep active reservations.
+        for (const [key, bucket] of this.clients) {
+          if (bucket.pending !== 0) continue;
+          this.clients.delete(key);
+          break;
+        }
+        if (this.clients.size >= this.clientCapacity) return undefined;
+      }
+      client = { until: now + windowMs, attempts: 0, pending: 0, accounts: new Map() };
+    } else if (now >= client.until) {
+      client.until = now + windowMs;
+      client.attempts = client.pending;
+      for (const [key, account] of client.accounts) {
+        if (account.pending === 0) client.accounts.delete(key);
+        else account.failures = 0;
+      }
     }
 
-    const reserved = account;
-    const deadline = reserved.until;
-    const ipDeadline = client.until;
-    reserved.pending++;
+    const account = client.accounts.get(username) ?? { failures: 0, pending: 0 };
+    if (client.pending >= 2 || client.attempts >= 30 || account.failures + account.pending >= 5) return undefined;
+    client.accounts.set(username, account);
+    this.clients.delete(ip);
+    this.clients.set(ip, client);
     client.attempts++;
     client.pending++;
+    account.pending++;
     this.active++;
+
+    const deadline = client.until;
     return (outcome) => {
-      reserved.pending--;
-      client.pending--;
-      if (client.until !== ipDeadline) client.carried--;
       this.active--;
-      if (reserved.until !== deadline || this.now() >= deadline) return;
-      if (outcome === 'success') reserved.failures = 0;
-      if (outcome === 'invalid') reserved.failures++;
+      client.pending--;
+      account.pending--;
+      if (client.until !== deadline || this.now() >= deadline) return;
+      if (outcome === 'success') account.failures = 0;
+      if (outcome === 'invalid') account.failures++;
     };
   }
 }
