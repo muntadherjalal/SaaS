@@ -3,14 +3,32 @@ export function formatIqd(amount: number): string {
   return `${new Intl.NumberFormat('ar-IQ').format(whole)} د.ع`;
 }
 
-export function formatUtcDateTime(iso: string): string {
+export function formatDateTimeInZone(iso: string, timeZone = 'Asia/Baghdad'): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return iso;
-  return new Intl.DateTimeFormat('ar-IQ', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-    timeZone: 'UTC',
-  }).format(new Date(ms)) + ' (UTC)';
+  let zone = timeZone || 'Asia/Baghdad';
+  try {
+    return (
+      new Intl.DateTimeFormat('ar-IQ', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+        timeZone: zone,
+      }).format(new Date(ms)) + ` (${zone})`
+    );
+  } catch {
+    zone = 'UTC';
+    return (
+      new Intl.DateTimeFormat('ar-IQ', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+        timeZone: zone,
+      }).format(new Date(ms)) + ' (UTC)'
+    );
+  }
+}
+
+export function formatUtcDateTime(iso: string): string {
+  return formatDateTimeInZone(iso, 'UTC');
 }
 
 export function formatMinutesAsHours(totalMinutes: number): string {

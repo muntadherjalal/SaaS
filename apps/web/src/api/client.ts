@@ -11,6 +11,9 @@ import {
   LoginRequest,
   PayrollPreview,
   ProtectedRequestOptions,
+  SalaryAdvance,
+  SalaryAdvanceInput,
+  SalaryAdvanceListResponse,
   SessionProofSnapshot,
   buildHrContextHeader,
   isSameActorTuple,
@@ -446,6 +449,38 @@ export class HttpDawamApi implements DawamApi {
     return this.request<PayrollPreview>(
       `/api/v1/payroll/preview?${params.toString()}`,
       { method: 'GET' },
+      { requireSessionProof: true, protectedOptions: options },
+    );
+  }
+
+  listSalaryAdvances(
+    employeeId: string,
+    month: string,
+    options?: ProtectedRequestOptions,
+  ): Promise<SalaryAdvanceListResponse> {
+    const params = new URLSearchParams({ employeeId, month });
+    return this.request<SalaryAdvanceListResponse>(
+      `/api/v1/payroll/advances?${params.toString()}`,
+      { method: 'GET' },
+      { requireSessionProof: true, protectedOptions: options },
+    );
+  }
+
+  createSalaryAdvance(
+    input: SalaryAdvanceInput,
+    options?: ProtectedRequestOptions,
+  ): Promise<SalaryAdvance> {
+    return this.request<SalaryAdvance>(
+      '/api/v1/payroll/advances',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          employeeId: input.employeeId,
+          month: input.month,
+          amount: input.amount,
+          note: input.note ?? null,
+        }),
+      },
       { requireSessionProof: true, protectedOptions: options },
     );
   }

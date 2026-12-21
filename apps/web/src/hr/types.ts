@@ -4,11 +4,28 @@ import { AccentPreset } from '../ui/theme';
 export type HrLocale = Locale;
 export type HrAccent = AccentPreset;
 
+export const DEFAULT_COMPANY_TIMEZONE = 'Asia/Baghdad';
+export const DEFAULT_MAX_SHIFT_HOURS = 16;
+export const MIN_MAX_SHIFT_HOURS = 1;
+export const MAX_MAX_SHIFT_HOURS = 24;
+export const COMMON_TIMEZONES = [
+  'Asia/Baghdad',
+  'UTC',
+  'Asia/Riyadh',
+  'Asia/Dubai',
+  'Asia/Amman',
+  'Asia/Beirut',
+  'Africa/Cairo',
+  'Europe/London',
+] as const;
+
 export interface HrCompany {
   id: string;
   displayName: string;
   preferredLocale: HrLocale;
   accent: HrAccent;
+  timezone: string;
+  maxShiftHours: number;
   version: number;
 }
 
@@ -16,6 +33,8 @@ export interface HrCompanyUpdateInput {
   displayName: string;
   preferredLocale: HrLocale;
   accent: HrAccent;
+  timezone?: string;
+  maxShiftHours?: number;
   version: number;
 }
 
@@ -148,6 +167,20 @@ export function validateOptionalJobTitle(raw: string): TextValidationResult<stri
  * Generates a secure lowercase UUIDv4 using the platform Web Crypto API.
  * Throws explicitly when crypto.randomUUID is unavailable (no weak fallback).
  */
+export function isValidTimeZone(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64 || !/^[A-Za-z0-9_/+.-]+$/.test(trimmed)) return false;
+  try {
+    return Boolean(new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).resolvedOptions().timeZone);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidMaxShiftHours(value: number): boolean {
+  return Number.isInteger(value) && value >= MIN_MAX_SHIFT_HOURS && value <= MAX_MAX_SHIFT_HOURS;
+}
+
 export function generateSecureUuidV4(): string {
   const randomUuidFn = globalThis.crypto?.randomUUID;
   if (typeof randomUuidFn !== 'function') {

@@ -7,7 +7,8 @@ import type {
   ListQuery, OrganizationCreate, OrganizationKind, OrganizationUnit, OrganizationUpdate,
 } from './types.ts';
 
-const companyColumns = 'id, display_name AS "displayName", preferred_locale AS "preferredLocale", accent, version';
+const companyColumns = 'id, display_name AS "displayName", preferred_locale AS "preferredLocale", accent, ' +
+  'timezone, max_shift_hours AS "maxShiftHours", version';
 const organizationColumns = 'id, name, version';
 const employeeColumns = 'id, display_name AS "displayName", branch_id AS "branchId", ' +
   'department_id AS "departmentId", job_title AS "jobTitle", version';
@@ -113,12 +114,15 @@ export class PostgresHrRepository implements HrRepository {
   updateCompany(actor: HrActor, update: CompanyUpdate): Promise<Company> {
     return this.mutate(actor, async (client, current) => {
       const { displayName, preferredLocale, accent, version } = update;
-      const fields = changedFields(current, version, { displayName, preferredLocale, accent });
+      const timezone = update.timezone ?? current.timezone;
+      const maxShiftHours = update.maxShiftHours ?? current.maxShiftHours;
+      const fields = changedFields(current, version, { displayName, preferredLocale, accent, timezone, maxShiftHours });
       if (!fields.length) return current;
       const { rows: [row] } = await client.query<Company>(
-        `UPDATE dawam_demo.companies SET display_name = $2, preferred_locale = $3, accent = $4, version = version + 1
-         WHERE id = $1 AND version = $5 RETURNING ${companyColumns}`,
-        [actor.companyId, displayName, preferredLocale, accent, version],
+        `UPDATE dawam_demo.companies
+         SET display_name = $2, preferred_locale = $3, accent = $4, timezone = $5, max_shift_hours = $6, version = version + 1
+         WHERE id = $1 AND version = $7 RETURNING ${companyColumns}`,
+        [actor.companyId, displayName, preferredLocale, accent, timezone, maxShiftHours, version],
       );
       return audit(client, actor, 'company', 'update', row, fields);
     });

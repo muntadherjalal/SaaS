@@ -1,4 +1,5 @@
-import { EmployeeSummary, PayrollPreview, Role } from '../api/types';
+import { FormEvent, useState } from 'react';
+import { EmployeeSummary, PayrollPolicy, PayrollPreview, Role, SalaryAdvance } from '../api/types';
 import { formatIqd, formatMinutesAsHours } from '../utils/format';
 
 interface PayrollPanelProps {
@@ -7,13 +8,27 @@ interface PayrollPanelProps {
   selectedEmployeeId: string;
   month: string;
   preview: PayrollPreview | null;
+  advances?: SalaryAdvance[];
   loading: boolean;
+  savingAdvance?: boolean;
   onChangeEmployee: (employeeId: string) => void;
   onChangeMonth: (month: string) => void;
   onRefresh: () => Promise<void>;
+  onAddAdvance?: (input: { amount: number; note: string | null }) => Promise<boolean>;
 }
 
 const YEAR_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+function policyLabel(policy: PayrollPolicy): string {
+  switch (policy) {
+    case 'monthly':
+      return 'شهري';
+    case 'daily':
+      return 'يومي';
+    case 'hourly':
+      return 'بالساعة';
+  }
+}
 
 export function PayrollPanel({
   role,
@@ -21,12 +36,16 @@ export function PayrollPanel({
   selectedEmployeeId,
   month,
   preview,
+  advances = [],
   loading,
+  savingAdvance = false,
   onChangeEmployee,
   onChangeMonth,
   onRefresh,
+  onAddAdvance,
 }: PayrollPanelProps) {
   const canSelectEmployee = role === 'admin' || role === 'accountant';
+  const canAddAdvance = canSelectEmployee && Boolean(onAddAdvance);
   const hasValidMonth = YEAR_MONTH_RE.test(month);
   const matchingPreview =
     preview &&
@@ -40,10 +59,49 @@ export function PayrollPanel({
     ? employees.find((emp) => emp.id === matchingPreview.employeeId)?.displayName
     : undefined;
 
+  const [advanceAmount, setAdvanceAmount] = useState('');
+  const [advanceNote, setAdvanceNote] = useState('');
+  const [advanceError, setAdvanceError] = useState<string | null>(null);
+
+  const scopedAdvances = advances.filter(
+    (item) => item.employeeId === selectedEmployeeId && item.month === month,
+  );
+  const advancesTotal =
+    matchingPreview?.advancesAmount ??
+    scopedAdvances.reduce((sum, item) => sum + item.amount, 0);
+
+  async function handleAddAdvance(e: FormEvent) {
+    e.preventDefault();
+    if (!onAddAdvance || !selectedEmployeeId || !hasValidMonth || savingAdvance) return;
+    setAdvanceError(null);
+    const trimmedAmount = advanceAmount.trim();
+    const parsed = Number(trimmedAmount);
+    if (!/^[1-9]\d*$/.test(trimmedAmount) || !Number.isSafeInteger(parsed) || parsed > 1_000_000_000) {
+      setAdvanceError('أدخل مبلغ سلفة صحيحاً بالدينار العراقي (عدد صحيح موجب).');
+      return;
+    }
+    const trimmedNote = advanceNote.trim();
+    if ([...trimmedNote].length > 200) {
+      setAdvanceError('يجب ألا تتجاوز الملاحظة 200 حرف.');
+      return;
+    }
+    const ok = await onAddAdvance({
+      amount: parsed,
+      note: trimmedNote.length > 0 ? trimmedNote : null,
+    });
+    if (ok) {
+      setAdvanceAmount('');
+      setAdvanceNote('');
+    }
+  }
+
   return (
     <section className="card card-full" aria-labelledby="payroll-title">
       <div className="card-header">
-        <h2 id="payroll-title">معاينة الرواتب التجريبية (IQD — أرقام اصطناعية)</h2>
+        <div className="status-bar">
+          <h2 id="payroll-title">معاينة الرواتب التجريبية (IQD — أرقام اصطناعية)</h2>
+          <span className="pill neutral">معاينة فقط</span>
+        </div>
         <button
           type="button"
           className="btn btn-secondary"
@@ -93,12 +151,21 @@ export function PayrollPanel({
                 : matchingPreview.employeeId}
             </strong>{' '}
             · الشهر: <span className="mono">{matchingPreview.month}</span>
+            {matchingPreview.timezone ? (
+              <>
+                {' '}· المنطقة الزمنية: <span className="mono">{matchingPreview.timezone}</span>
+              </>
+            ) : null}
           </p>
 
           <div className="metrics-grid">
             <div className="metric-box">
               <span className="label">السياسة التجريبية</span>
-              <span className="value">{matchingPreview.policy === 'monthly' ? 'شهري' : 'بالساعة'}</span>
+              <span className="value">{policyLabel(matchingPreview.policy)}</span>
+            </div>
+            <div className="metric-box">
+              <span className="label">أيام العمل المحتسبة</span>
+              <span className="value">{matchingPreview.workedDays ?? 0}</span>
             </div>
             <div className="metric-box">
               <span className="label">الدقائق المحتسبة (مقترنة ومقبولة)</span>
@@ -107,6 +174,10 @@ export function PayrollPanel({
             <div className="metric-box">
               <span className="label">المبلغ الأساسي</span>
               <span className="value">{formatIqd(matchingPreview.baseAmount)}</span>
+            </div>
+            <div className="metric-box">
+              <span className="label">السلف المخصومة</span>
+              <span className="value">{formatIqd(advancesTotal)}</span>
             </div>
             <div className="metric-box">
               <span className="label">التسويات</span>
@@ -132,6 +203,83 @@ export function PayrollPanel({
         <p className="muted">
           {loading ? 'جاري تحميل معاينة الراتب للخيار المحدد...' : 'لم يتم تحميل معاينة الراتب للخيار المحدد بعد.'}
         </p>
+      )}
+
+      {selectedEmployeeId && hasValidMonth && (
+        <div style={{ marginTop: '1rem', borderTop: '1px solid var(--border-subtle, #d8dde6)', paddingTop: '0.9rem' }}>
+          <h3 style={{ margin: '0 0 0.6rem' }}>السلف المسجلة للشهر ({scopedAdvances.length})</h3>
+
+          {canAddAdvance && (
+            <form onSubmit={(e) => void handleAddAdvance(e)} className="controls-grid" style={{ marginBottom: '0.75rem' }}>
+              <div className="field">
+                <label htmlFor="advance-amount">مبلغ السلفة (IQD)</label>
+                <input
+                  id="advance-amount"
+                  type="number"
+                  min={1}
+                  max={1000000000}
+                  step={1}
+                  value={advanceAmount}
+                  onChange={(e) => setAdvanceAmount(e.target.value)}
+                  disabled={savingAdvance || loading}
+                  placeholder="مثال: 50000"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="advance-note">ملاحظة (اختياري)</label>
+                <input
+                  id="advance-note"
+                  type="text"
+                  maxLength={200}
+                  value={advanceNote}
+                  onChange={(e) => setAdvanceNote(e.target.value)}
+                  disabled={savingAdvance || loading}
+                  placeholder="مثال: سلفة منتصف الشهر"
+                />
+              </div>
+              <div className="field" style={{ justifyContent: 'flex-end' }}>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={savingAdvance || loading || !advanceAmount.trim()}
+                >
+                  {savingAdvance ? 'جاري التسجيل...' : 'تسجيل سلفة'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {advanceError && (
+            <div className="alert err" role="alert">
+              <span>{advanceError}</span>
+            </div>
+          )}
+
+          {scopedAdvances.length === 0 ? (
+            <p className="muted">لا توجد سلف مسجلة لهذا الموظف في الشهر المحدد.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>المبلغ</th>
+                    <th>الملاحظة</th>
+                    <th>بواسطة</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scopedAdvances.map((adv) => (
+                    <tr key={adv.id}>
+                      <td>{formatIqd(adv.amount)}</td>
+                      <td>{adv.note ?? '—'}</td>
+                      <td className="mono">{adv.createdBy}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       )}
     </section>
   );

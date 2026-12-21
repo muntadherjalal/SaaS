@@ -11,8 +11,12 @@ import {
   EmployeeSummary,
   HealthResponse,
   LoginRequest,
+  PayrollPolicy,
   PayrollPreview,
   ProtectedRequestOptions,
+  SalaryAdvance,
+  SalaryAdvanceInput,
+  SalaryAdvanceListResponse,
   SessionProofSnapshot,
   buildHrContextHeader,
   isCompatibleVerification,
@@ -21,11 +25,15 @@ import {
   normalizeActor,
 } from './types';
 import {
+  DEFAULT_COMPANY_TIMEZONE,
+  DEFAULT_MAX_SHIFT_HOURS,
   HrBranch,
   HrCompany,
   HrDepartment,
   HrEmployee,
   isValidLookupId,
+  isValidMaxShiftHours,
+  isValidTimeZone,
   isValidUuidV4,
   validateOptionalJobTitle,
   validateRequiredText,
@@ -120,6 +128,8 @@ function createInitialHrStore(): Record<string, TenantHrStore> {
         displayName: 'شركة دوام التجريبية ١',
         preferredLocale: 'ar',
         accent: 'blue',
+        timezone: DEFAULT_COMPANY_TIMEZONE,
+        maxShiftHours: DEFAULT_MAX_SHIFT_HOURS,
         version: 1,
       },
       branches: [
@@ -154,6 +164,8 @@ function createInitialHrStore(): Record<string, TenantHrStore> {
         displayName: 'شركة دوام التجريبية ٢',
         preferredLocale: 'en',
         accent: 'teal',
+        timezone: DEFAULT_COMPANY_TIMEZONE,
+        maxShiftHours: DEFAULT_MAX_SHIFT_HOURS,
         version: 1,
       },
       branches: [
@@ -181,6 +193,11 @@ function createInitialHrStore(): Record<string, TenantHrStore> {
 export class FixtureDawamApi implements DawamApi {
   readonly kind = 'fixture' as const;
   private events: AttendanceEvent[] = [...SEEDED_EVENTS];
+  private advances: SalaryAdvance[] = [];
+  private employeePolicies = new Map<string, { kind: PayrollPolicy; rate: number }>([
+    ['employee-1', { kind: 'monthly', rate: 900_000 }],
+    ['employee-2', { kind: 'hourly', rate: 15_000 }],
+  ]);
   private hrStore: Record<string, TenantHrStore> = createInitialHrStore();
   private seq = 100;
   private currentActor: BootstrapActor | null;
@@ -261,12 +278,17 @@ export class FixtureDawamApi implements DawamApi {
   /** Test helper to customize company preferences on the mock server (e.g. F05 tests). */
   setCompanyDefaultsForTest(
     companyId: string,
-    patch: Partial<Pick<HrCompany, 'displayName' | 'preferredLocale' | 'accent' | 'version'>>,
+    patch: Partial<Pick<HrCompany, 'displayName' | 'preferredLocale' | 'accent' | 'timezone' | 'maxShiftHours' | 'version'>>,
   ): void {
     const store = this.hrStore[companyId];
     if (store) {
       store.company = { ...store.company, ...patch };
     }
+  }
+
+  /** Test helper to customize an employee's pay policy on the mock server. */
+  setEmployeePayPolicyForTest(employeeId: string, kind: PayrollPolicy, rate: number): void {
+    this.employeePolicies.set(employeeId, { kind, rate });
   }
 
   /** Test helper to simulate cross-tab cookie switch on the mock server without client broadcast. */
@@ -392,21 +414,49 @@ export class FixtureDawamApi implements DawamApi {
       return { ...existing };
     }
 
-    const empEvents = this.events
-      .filter((e) => e.employeeId === input.employeeId)
+    const company = this.hrStore[profile.companyId]?.company;
+    const maxShiftMs = (company?.maxShiftHours ?? DEFAULT_MAX_SHIFT_HOURS) * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    const occurredMs = Date.parse(input.occurredAt);
+    const offlineOver24h = nowMs - occurredMs > 24 * 60 * 60 * 1000;
+
+    const acceptedEmpEvents = this.events
+      .filter((e) => e.employeeId === input.employeeId && e.status === 'ACCEPTED')
       .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt));
-    const last = empEvents[empEvents.length - 1];
-    const isOutOfOrder =
-      (last && input.occurredAt < last.occurredAt) ||
-      (input.kind === 'IN' && last?.kind === 'IN') ||
-      (input.kind === 'OUT' && (!last || last.kind === 'OUT'));
+    const last = acceptedEmpEvents[acceptedEmpEvents.length - 1];
+
+    let status: AttendanceEvent['status'];
+    if (!last) {
+      status = input.kind === 'IN' && !offlineOver24h ? 'ACCEPTED' : 'REVIEW';
+    } else {
+      const elapsedMs = occurredMs - Date.parse(last.occurredAt);
+      if (last.kind === 'IN') {
+        if (input.kind === 'OUT') {
+          if (elapsedMs <= 0) {
+            status = 'REVIEW';
+          } else if (elapsedMs > maxShiftMs) {
+            last.status = 'REVIEW';
+            status = 'REVIEW';
+          } else {
+            status = offlineOver24h ? 'REVIEW' : 'ACCEPTED';
+          }
+        } else if (elapsedMs > maxShiftMs) {
+          last.status = 'REVIEW';
+          status = offlineOver24h ? 'REVIEW' : 'ACCEPTED';
+        } else {
+          status = 'REVIEW';
+        }
+      } else {
+        status = input.kind === 'IN' && elapsedMs > 0 && !offlineOver24h ? 'ACCEPTED' : 'REVIEW';
+      }
+    }
 
     this.seq += 1;
     const created: AttendanceEvent = {
       ...input,
       id: `evt-fixture-${this.seq}`,
-      status: isOutOfOrder ? 'REVIEW' : 'ACCEPTED',
-      receivedAt: new Date().toISOString(),
+      status,
+      receivedAt: new Date(nowMs).toISOString(),
     };
     this.events.push(created);
     return { ...created };
@@ -423,6 +473,64 @@ export class FixtureDawamApi implements DawamApi {
     return {
       events: filtered.slice().sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)),
     };
+  }
+
+  async listSalaryAdvances(
+    employeeId: string,
+    month: string,
+    options?: ProtectedRequestOptions,
+  ): Promise<SalaryAdvanceListResponse> {
+    const profile = this.requireActor(options);
+    if (profile.role === 'kiosk') {
+      throw new ApiClientError('حساب الكشك غير مخول لعرض السلف', {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    if (profile.role === 'employee' && profile.employeeId !== employeeId) {
+      throw new ApiClientError('لا يمكن للموظف عرض سلف موظف آخر', {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    const matching = this.advances
+      .filter((item) => item.employeeId === employeeId && item.month === month)
+      .map((item) => ({ ...item }));
+    const totalAmount = matching.reduce((sum, item) => sum + item.amount, 0);
+    return { advances: matching, totalAmount };
+  }
+
+  async createSalaryAdvance(
+    input: SalaryAdvanceInput,
+    options?: ProtectedRequestOptions,
+  ): Promise<SalaryAdvance> {
+    const profile = this.requireActor(options);
+    if (profile.role !== 'admin' && profile.role !== 'accountant') {
+      throw new ApiClientError('صلاحية تسجيل السلفة محصورة بالمدير والمحاسب', {
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    if (!Number.isInteger(input.amount) || input.amount < 1 || input.amount > 1_000_000_000) {
+      throw new ApiClientError('مبلغ السلفة غير صالح', {
+        status: 400,
+        code: 'INVALID_REQUEST',
+      });
+    }
+    const trimmedNote =
+      input.note === undefined || input.note === null ? null : input.note.trim() || null;
+    this.seq += 1;
+    const created: SalaryAdvance = {
+      id: `adv-fixture-${this.seq}`,
+      employeeId: input.employeeId,
+      month: input.month,
+      amount: input.amount,
+      note: trimmedNote,
+      createdBy: profile.id,
+      createdAt: new Date().toISOString(),
+    };
+    this.advances.push(created);
+    return { ...created };
   }
 
   async payrollPreview(
@@ -444,6 +552,9 @@ export class FixtureDawamApi implements DawamApi {
       });
     }
 
+    const company = this.hrStore[profile.companyId]?.company;
+    const timezone = company?.timezone ?? DEFAULT_COMPANY_TIMEZONE;
+
     const acceptedMonthEvents = this.events
       .filter(
         (e) =>
@@ -454,34 +565,59 @@ export class FixtureDawamApi implements DawamApi {
       .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt));
 
     let workedMinutes = 0;
+    const workedDaysSet = new Set<string>();
     let openIn: Date | null = null;
     for (const ev of acceptedMonthEvents) {
       if (ev.kind === 'IN') {
         openIn = new Date(ev.occurredAt);
       } else if (ev.kind === 'OUT' && openIn) {
         const diff = Math.round((new Date(ev.occurredAt).getTime() - openIn.getTime()) / 60000);
-        if (diff > 0) workedMinutes += diff;
+        if (diff > 0) {
+          workedMinutes += diff;
+          workedDaysSet.add(
+            new Intl.DateTimeFormat('en-CA', {
+              timeZone: timezone,
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+            }).format(openIn),
+          );
+        }
         openIn = null;
       }
     }
 
-    const isHourly = employeeId === 'employee-2';
-    const baseAmount = isHourly ? Math.round((workedMinutes / 60) * 15000) : 900000;
-    const adjustmentsAmount = isHourly ? 0 : 50000;
+    const policyConfig = this.employeePolicies.get(employeeId) ?? { kind: 'monthly' as PayrollPolicy, rate: 900_000 };
+    const workedDays = workedDaysSet.size;
+    const baseAmount =
+      policyConfig.kind === 'monthly'
+        ? policyConfig.rate
+        : policyConfig.kind === 'daily'
+          ? workedDays * policyConfig.rate
+          : Math.round((workedMinutes / 60) * policyConfig.rate);
+    const advancesAmount = this.advances
+      .filter((item) => item.employeeId === employeeId && item.month === month)
+      .reduce((sum, item) => sum + item.amount, 0);
+    const adjustmentsAmount = advancesAmount === 0 ? 0 : -advancesAmount;
     const totalAmount = baseAmount + adjustmentsAmount;
 
     return {
       employeeId,
       month,
+      timezone,
+      previewOnly: true,
       currency: 'IQD',
-      policy: isHourly ? 'hourly' : 'monthly',
+      policy: policyConfig.kind,
       baseAmount,
+      advancesAmount,
       adjustmentsAmount,
       totalAmount,
       workedMinutes,
+      workedDays,
       warnings: [
         'أرقام اصطناعية تجريبية فقط — لا تمثل استحقاقاً فعلياً أو التزاماً قانونياً.',
         ...(openIn ? ['يوجد تسجيل دخول غير مقترن بتسجيل خروج ضمن الشهر المحدد.'] : []),
+        ...(totalAmount < 0 ? ['مجموع السلف يتجاوز المبلغ الأساسي في المعاينة.'] : []),
       ],
     };
   }
@@ -544,16 +680,27 @@ export class FixtureDawamApi implements DawamApi {
       if (body.version !== tenant.company.version) {
         throw new ApiClientError('Version conflict', { status: 409, code: 'VERSION_CONFLICT' });
       }
+      const nextTimezone =
+        body.timezone === undefined ? tenant.company.timezone : String(body.timezone).trim();
+      const nextMaxShift =
+        body.maxShiftHours === undefined ? tenant.company.maxShiftHours : Number(body.maxShiftHours);
+      if (!isValidTimeZone(nextTimezone) || !isValidMaxShiftHours(nextMaxShift)) {
+        throw new ApiClientError('Invalid company policy', { status: 400, code: 'INVALID_REQUEST' });
+      }
       const changed =
         tenant.company.displayName !== validName.value ||
         tenant.company.preferredLocale !== body.preferredLocale ||
-        tenant.company.accent !== body.accent;
+        tenant.company.accent !== body.accent ||
+        tenant.company.timezone !== nextTimezone ||
+        tenant.company.maxShiftHours !== nextMaxShift;
       if (changed) {
         tenant.company = {
           ...tenant.company,
           displayName: validName.value,
           preferredLocale: body.preferredLocale as HrCompany['preferredLocale'],
           accent: body.accent as HrCompany['accent'],
+          timezone: nextTimezone,
+          maxShiftHours: nextMaxShift,
           version: tenant.company.version + 1,
         };
       }

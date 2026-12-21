@@ -14,6 +14,7 @@ import {
   DawamApi,
   PayrollPreview,
   ProtectedRequestOptions,
+  SalaryAdvance,
   isCompatibleVerification,
   isSameActorTuple,
   normalizeActor,
@@ -25,7 +26,7 @@ import { PayrollPanel } from './components/PayrollPanel';
 import { PunchCard, PunchSubmission } from './components/PunchCard';
 import { OwnEmployeeProfile } from './hr/EmployeeProfile';
 import { Workspace } from './hr/Workspace';
-import { HrCompany } from './hr/types';
+import { DEFAULT_COMPANY_TIMEZONE, HrCompany } from './hr/types';
 import { AcceptedUiSession, useHr } from './hr/useHr';
 import { DEFAULT_SYNCING_STALE_MS, IndexedDbOutbox, OutboxRecord, OutboxScope } from './outbox/indexedDbOutbox';
 import { AppShell, EmployeeSection, WorkspaceSection } from './ui/Shell';
@@ -141,6 +142,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   const [companyPreferredLocale, setCompanyPreferredLocale] = useState<Locale | null>(null);
   const [companyAccent, setCompanyAccent] = useState<AccentPreset | null>(DEFAULT_ACCENT_PRESET);
   const [companyDisplayName, setCompanyDisplayName] = useState<string | null>(null);
+  const [companyTimezone, setCompanyTimezone] = useState<string>(DEFAULT_COMPANY_TIMEZONE);
 
   const effectiveLocale = useMemo(
     () => resolveEffectiveLocale(userLocaleOverride, companyPreferredLocale),
@@ -218,6 +220,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [events, setEvents] = useState<AttendanceEvent[]>([]);
   const [payroll, setPayroll] = useState<PayrollPreview | null>(null);
+  const [payrollAdvances, setPayrollAdvances] = useState<SalaryAdvance[]>([]);
+  const [savingAdvance, setSavingAdvance] = useState<boolean>(false);
   const [payrollEmployeeId, setPayrollEmployeeId] = useState<string>('');
   const [payrollMonth, setPayrollMonth] = useState<string>('2026-12');
   const payrollSelection = useRef({ employeeId: payrollEmployeeId, month: payrollMonth });
@@ -268,6 +272,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     payrollSeqRef.current += 1;
     setEvents([]);
     setPayroll(null);
+    setPayrollAdvances([]);
+    setSavingAdvance(false);
     setLoadingPayroll(false);
     setLoadingData(false);
   }, []);
@@ -280,6 +286,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     setBootstrap(null);
     setEvents([]);
     setPayroll(null);
+    setPayrollAdvances([]);
+    setSavingAdvance(false);
     payrollSelection.current.employeeId = '';
     setPayrollEmployeeId('');
     setLoadingPayroll(false);
@@ -291,6 +299,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     setCompanyDisplayName(null);
     setCompanyPreferredLocale(null);
     setCompanyAccent(DEFAULT_ACCENT_PRESET);
+    setCompanyTimezone(DEFAULT_COMPANY_TIMEZONE);
     setWorkspaceSection('overview');
     setEmployeeSection('attendance');
   }, []);
@@ -562,13 +571,18 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
           return;
         }
 
-        const [attRes, payRes] = await Promise.all([
+        const shouldFetchPayroll =
+          Boolean(targetEmpId) && PAYROLL_MONTH_RE.test(selectedMonth) && paySeq === payrollSeqRef.current;
+        const [attRes, payRes, advRes] = await Promise.all([
           api.listAttendance(reqOpts),
-          targetEmpId && PAYROLL_MONTH_RE.test(selectedMonth) && paySeq === payrollSeqRef.current
+          shouldFetchPayroll
             ? api.payrollPreview(targetEmpId, selectedMonth, reqOpts).catch((error: unknown) => {
                 if (error instanceof ApiClientError && error.status === 422) return null;
                 throw error;
               })
+            : Promise.resolve(null),
+          shouldFetchPayroll && typeof api.listSalaryAdvances === 'function'
+            ? api.listSalaryAdvances(targetEmpId, selectedMonth, reqOpts)
             : Promise.resolve(null),
         ]);
         if (!isCurrentLoad()) return;
@@ -609,6 +623,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
             setPayrollEmployeeId(targetEmpId);
           }
           setPayroll(payRes?.employeeId === targetEmpId && payRes.month === selectedMonth ? payRes : null);
+          setPayrollAdvances(advRes?.advances ?? []);
         }
       } catch (err) {
         if (!isCurrentLoad()) return;
@@ -692,7 +707,12 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         }
 
         const reqOpts = buildBoundRequestOptions(activeActor, preMe.csrfToken);
-        const payRes = await api.payrollPreview(targetId, targetMonth, reqOpts);
+        const [payRes, advRes] = await Promise.all([
+          api.payrollPreview(targetId, targetMonth, reqOpts),
+          typeof api.listSalaryAdvances === 'function'
+            ? api.listSalaryAdvances(targetId, targetMonth, reqOpts)
+            : Promise.resolve(null),
+        ]);
         if (!isCurrentPayroll()) return;
 
         // Post-check server authority before publishing payroll result.
@@ -715,10 +735,12 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         }
         if (payRes.employeeId !== targetId || payRes.month !== targetMonth) {
           setPayroll(null);
+          setPayrollAdvances([]);
           return;
         }
 
         setPayroll(payRes);
+        setPayrollAdvances(advRes?.advances ?? []);
       } catch (err) {
         if (!isCurrentPayroll()) return;
         if (isSessionScopeChangedError(err)) {
@@ -757,6 +779,82 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     ],
   );
 
+  const handleAddAdvance = useCallback(
+    async (input: { amount: number; note: string | null }): Promise<boolean> => {
+      if (enforcePendingLogoutMarker()) return false;
+      if (checkSessionExpiry()) return false;
+      if (
+        !sessionActor ||
+        (sessionActor.role !== 'admin' && sessionActor.role !== 'accountant') ||
+        typeof api.createSalaryAdvance !== 'function' ||
+        !isOnline ||
+        protectedDataLockedRef.current
+      ) {
+        return false;
+      }
+      const targetId = payrollSelection.current.employeeId;
+      const targetMonth = payrollSelection.current.month;
+      if (!targetId || !PAYROLL_MONTH_RE.test(targetMonth)) return false;
+
+      const gen = sessionGenRef.current;
+      const activeActor = normalizeActor(sessionActor);
+      const startCsrf = acceptedSessionRef.current?.csrfToken ?? null;
+
+      setSavingAdvance(true);
+      setApiError(null);
+      try {
+        const preMe = await api.me();
+        if (gen !== sessionGenRef.current) return false;
+        if (!isMatchingActiveSession(preMe, activeActor, startCsrf)) {
+          await reconcileAuthorityChange(preMe);
+          return false;
+        }
+        const reqOpts = buildBoundRequestOptions(activeActor, preMe.csrfToken);
+        await api.createSalaryAdvance(
+          { employeeId: targetId, month: targetMonth, amount: input.amount, note: input.note },
+          reqOpts,
+        );
+        if (gen !== sessionGenRef.current) return false;
+        setStatusNotice('تم تسجيل السلفة وخصمها في معاينة الراتب.');
+        await refreshPayrollOnly({ employeeId: targetId, month: targetMonth });
+        return true;
+      } catch (err) {
+        if (gen !== sessionGenRef.current) return false;
+        if (isSessionScopeChangedError(err)) {
+          await reconcileAuthorityChange(undefined);
+          return false;
+        }
+        if (isAuthFailureError(err)) {
+          handleAuthFailure();
+          return false;
+        }
+        if (err instanceof ApiClientError && err.isNetworkError) {
+          clearProtectedLegacyData();
+          hrLockRef.current();
+        }
+        setApiError(formatApiError(err));
+        return false;
+      } finally {
+        if (gen === sessionGenRef.current) {
+          setSavingAdvance(false);
+        }
+      }
+    },
+    [
+      api,
+      sessionActor,
+      isOnline,
+      enforcePendingLogoutMarker,
+      checkSessionExpiry,
+      isMatchingActiveSession,
+      buildBoundRequestOptions,
+      reconcileAuthorityChange,
+      refreshPayrollOnly,
+      handleAuthFailure,
+      clearProtectedLegacyData,
+    ],
+  );
+
   const handleChangePayrollEmployee = useCallback(
     (nextEmployeeId: string) => {
       payrollSeqRef.current += 1;
@@ -764,6 +862,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       setLoadingPayroll(false);
       setPayrollEmployeeId(nextEmployeeId);
       setPayroll(null);
+      setPayrollAdvances([]);
       if (
         authStatus === 'authenticated' &&
         sessionActor &&
@@ -786,6 +885,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       setLoadingPayroll(false);
       setPayrollMonth(nextMonth);
       setPayroll(null);
+      setPayrollAdvances([]);
       const activeEmpId =
         sessionActor?.role === 'employee'
           ? (sessionActor.employeeId ?? sessionActor.id)
@@ -817,11 +917,13 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       setCompanyDisplayName(null);
       setCompanyPreferredLocale(null);
       setCompanyAccent(DEFAULT_ACCENT_PRESET);
+      setCompanyTimezone(DEFAULT_COMPANY_TIMEZONE);
       return;
     }
     setCompanyDisplayName(loaded.displayName);
     setCompanyPreferredLocale(loaded.preferredLocale);
     setCompanyAccent(loaded.accent);
+    setCompanyTimezone(loaded.timezone || DEFAULT_COMPANY_TIMEZONE);
   }, []);
 
   const hr = useHr({
@@ -1722,6 +1824,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
               role={effectiveRole}
               events={events}
               employees={employees}
+              timezone={companyTimezone}
               loading={loadingData || loadingPayroll}
               onRefresh={() => loadProtectedData(sessionActor)}
             />
@@ -1732,10 +1835,17 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
               selectedEmployeeId={effectivePayrollEmployeeId}
               month={payrollMonth}
               preview={payroll}
+              advances={payrollAdvances}
               loading={loadingData || loadingPayroll}
+              savingAdvance={savingAdvance}
               onChangeEmployee={handleChangePayrollEmployee}
               onChangeMonth={handleChangePayrollMonth}
               onRefresh={() => refreshPayrollOnly()}
+              onAddAdvance={
+                effectiveRole === 'admin' || effectiveRole === 'accountant'
+                  ? handleAddAdvance
+                  : undefined
+              }
             />
           </>
         )}

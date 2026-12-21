@@ -11,8 +11,11 @@ export const api = '/api/v1';
 export const host = `${apiHost}:${apiPort}`;
 export const origin = browserOrigin;
 
-export function createTestApp(repository = new MemoryRepository()) {
-  return createApp(repository, new MemoryAuthRepository());
+export function createTestApp(
+  repository = new MemoryRepository(),
+  { now = () => new Date('2026-12-11T07:00:00Z') }: { now?: () => Date } = {},
+) {
+  return createApp(repository, new MemoryAuthRepository(), { now });
 }
 
 export function attemptLogin(app: FastifyInstance, username: string, password = testPassword, previous?: string) {

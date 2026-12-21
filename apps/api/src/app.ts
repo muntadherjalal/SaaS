@@ -3,7 +3,14 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { AuthService, cookieAttributes, cookieName, cookieToken, publicActor } from './auth.ts';
 import type { AuthenticatedSession, AuthRepository, Principal } from './auth.ts';
 import { apiHost, apiPort, browserOrigin } from './config.ts';
-import { ApiError, calculatePayroll, parseOccurredAt, payrollMonthBounds } from './domain.ts';
+import {
+  ApiError,
+  applyMissingCheckoutReview,
+  calculatePayroll,
+  MAX_SALARY_ADVANCE_IQD,
+  parseOccurredAt,
+  payrollMonthBounds,
+} from './domain.ts';
 import type { EventInput } from './domain.ts';
 import type { Employee } from './fixtures.ts';
 import type { HrRepository } from './hr/repository.ts';
@@ -31,15 +38,41 @@ const eventBody = {
     verification: { enum: ['DEMO_PIN', 'DEMO_QR'] },
   },
 };
+const monthPattern = '^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])$';
 const monthQuery = {
   type: 'object',
   additionalProperties: false,
   required: ['employeeId', 'month'],
   properties: {
     employeeId: identifier,
-    month: { type: 'string', pattern: '^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])$' },
+    month: { type: 'string', pattern: monthPattern },
   },
 };
+type SalaryAdvanceBody = { employeeId: string; month: string; amount: number; note?: string | null };
+const salaryAdvanceBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['employeeId', 'month', 'amount'],
+  properties: {
+    employeeId: identifier,
+    month: { type: 'string', pattern: monthPattern },
+    amount: { type: 'integer', minimum: 1, maximum: MAX_SALARY_ADVANCE_IQD },
+    note: { type: ['string', 'null'], maxLength: 400 },
+  },
+};
+const unsafeAdvanceText = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u;
+
+function normalizeAdvanceNote(note: string | null | undefined): string | null {
+  if (note === undefined || note === null) return null;
+  if (unsafeAdvanceText.test(note)) {
+    throw new ApiError(400, 'INVALID_REQUEST', 'The advance note contains disallowed control characters.');
+  }
+  const trimmed = note.trim();
+  if (trimmed.length === 0 || [...trimmed].length > 200) {
+    throw new ApiError(400, 'INVALID_REQUEST', 'The advance note must be 1 to 200 characters or null.');
+  }
+  return trimmed;
+}
 type LoginBody = { username: string; password: string };
 const loginBody = {
   type: 'object',
@@ -101,7 +134,11 @@ function allowRoles(...roles: Principal['role'][]) {
 export function createApp(
   repository: AttendanceRepository,
   authRepository: AuthRepository,
-  { auth = new AuthService(authRepository), hr }: { auth?: AuthService; hr?: HrRepository } = {},
+  { auth = new AuthService(authRepository), hr, now = () => new Date() }: {
+    auth?: AuthService;
+    hr?: HrRepository;
+    now?: () => Date;
+  } = {},
 ) {
   const app = Fastify({
     bodyLimit: 16 * 1024,
@@ -249,32 +286,35 @@ export function createApp(
         ) throw denied();
 
         parseOccurredAt(input.occurredAt);
-        const now = performance.now();
-        if (now >= submissionWindow) {
+        const nowPerf = performance.now();
+        if (nowPerf >= submissionWindow) {
           submissions.clear();
-          submissionWindow = now + 60_000;
+          submissionWindow = nowPerf + 60_000;
         }
         const key = JSON.stringify([actor.companyId, actor.id]);
         const attempts = submissions.get(key) ?? 0;
         if (attempts >= 60) {
-          reply.header('Retry-After', String(Math.ceil((submissionWindow - now) / 1000)));
+          reply.header('Retry-After', String(Math.ceil((submissionWindow - nowPerf) / 1000)));
           throw new ApiError(429, 'ATTENDANCE_RATE_LIMIT', 'Too many attendance submissions. Try again later.');
         }
         submissions.set(key, attempts + 1);
         const employee = await findEmployee(repository, actor, input.employeeId);
         if (actor.role === 'kiosk' && employee.branchId !== actor.branch.id) throw denied();
         await refreshProvedSession(request);
-        return repository.capture(employee, input, new Date());
+        return repository.capture(employee, input, now());
       });
 
       protectedApi.get('/attendance', { onRequest: allowRoles('admin', 'accountant', 'employee') }, async (request) => {
         await refreshProvedSession(request);
         const { principal: actor } = sessionOf(request);
+        const policy = await repository.getCompanyPolicy(actor.companyId);
         if (actor.role === 'admin' || actor.role === 'accountant') {
-          return { events: await repository.listEvents(actor.companyId) };
+          const events = await repository.listEvents(actor.companyId);
+          return { events: applyMissingCheckoutReview(events, now(), policy.maxShiftHours) };
         }
         if (actor.role === 'employee' && actor.employeeId) {
-          return { events: await repository.listEvents(actor.companyId, actor.employeeId) };
+          const events = await repository.listEvents(actor.companyId, actor.employeeId);
+          return { events: applyMissingCheckoutReview(events, now(), policy.maxShiftHours) };
         }
         throw denied();
       });
@@ -290,9 +330,55 @@ export function createApp(
             (actor.role === 'employee' && actor.employeeId === employeeId))) throw denied();
           const employee = await findEmployee(repository, actor, employeeId);
           await refreshProvedSession(request);
-          const { start, end } = payrollMonthBounds(month);
-          const events = await repository.listPayrollEvents(actor.companyId, employee.id, start, end);
-          return calculatePayroll(employee.id, month, employee.payPolicy, events);
+          const policy = await repository.getCompanyPolicy(actor.companyId);
+          const { start, end } = payrollMonthBounds(month, policy.timezone);
+          const [events, advances] = await Promise.all([
+            repository.listPayrollEvents(actor.companyId, employee.id, start, end),
+            repository.listSalaryAdvances(actor.companyId, employee.id, month),
+          ]);
+          return calculatePayroll(employee.id, month, employee.payPolicy, events, {
+            timeZone: policy.timezone,
+            maxShiftHours: policy.maxShiftHours,
+            now: now(),
+            advances,
+          });
+        },
+      );
+
+      protectedApi.get<{ Querystring: { employeeId: string; month: string } }>(
+        '/payroll/advances', {
+          onRequest: allowRoles('admin', 'accountant', 'employee'),
+          schema: { querystring: monthQuery },
+        }, async (request) => {
+          const { principal: actor } = sessionOf(request);
+          const { employeeId, month } = request.query;
+          if (!(actor.role === 'admin' || actor.role === 'accountant' ||
+            (actor.role === 'employee' && actor.employeeId === employeeId))) throw denied();
+          const employee = await findEmployee(repository, actor, employeeId);
+          await refreshProvedSession(request);
+          const advances = await repository.listSalaryAdvances(actor.companyId, employee.id, month);
+          const totalAmount = advances.reduce((sum, item) => sum + item.amount, 0);
+          return { advances, totalAmount };
+        },
+      );
+
+      protectedApi.post<{ Body: SalaryAdvanceBody }>(
+        '/payroll/advances', {
+          onRequest: [allowRoles('admin', 'accountant'), async (request) => requireJson(request)],
+          schema: { body: salaryAdvanceBody },
+        }, async (request, reply) => {
+          const { principal: actor } = sessionOf(request);
+          const { employeeId, month, amount, note } = request.body;
+          const normalizedNote = normalizeAdvanceNote(note);
+          const employee = await findEmployee(repository, actor, employeeId);
+          await refreshProvedSession(request);
+          const created = await repository.createSalaryAdvance(
+            actor.companyId,
+            actor.id,
+            { employeeId: employee.id, month, amount, note: normalizedNote },
+            now(),
+          );
+          return reply.code(201).send(created);
         },
       );
     });

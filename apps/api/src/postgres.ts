@@ -3,11 +3,25 @@ import { runtimeDatabase, testDatabasePattern } from './config.ts';
 import type { SeedAccount } from './fixtures.ts';
 import type { PasswordVerifier } from './password.ts';
 
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
-import { ApiError, recordEvent, replayEvent } from './domain.ts';
-import type { AttendanceEvent, EventInput, PayPolicy } from './domain.ts';
+import {
+  ApiError,
+  DEFAULT_COMPANY_TIMEZONE,
+  DEFAULT_MAX_SHIFT_HOURS,
+  recordEventDecision,
+  replayEvent,
+} from './domain.ts';
+import type {
+  AttendanceEvent,
+  CompanyAttendancePolicy,
+  EventInput,
+  PayPolicy,
+  SalaryAdvance,
+  SalaryAdvanceInput,
+} from './domain.ts';
 import { employees, tenants } from './fixtures.ts';
 import type { Employee } from './fixtures.ts';
 import type { AttendanceRepository } from './repository.ts';
@@ -15,12 +29,16 @@ import { attendanceHistoryLimit, checkPayrollEventCount, payrollMonthEventLimit 
 
 type EventRow = Omit<AttendanceEvent, 'receivedAt'> & { receivedAt: Date };
 type EmployeeRow = Omit<Employee, 'payPolicy'> & { payKind: PayPolicy['kind']; payRate: number };
+type SalaryAdvanceRow = Omit<SalaryAdvance, 'createdAt'> & { createdAt: Date };
 
 const employeeSelect = 'SELECT id, company_id AS "companyId", branch_id AS "branchId", display_name AS "displayName", ' +
   'pay_policy AS "payKind", pay_rate AS "payRate" FROM dawam_demo.employees WHERE company_id = $1';
 const eventColumns =
   'id, client_event_id AS "clientEventId", employee_id AS "employeeId", kind, ' +
   'occurred_at_input AS "occurredAt", source, verification, status, received_at AS "receivedAt"';
+const advanceColumns =
+  'id, employee_id AS "employeeId", payroll_month AS month, amount, note, ' +
+  'created_by AS "createdBy", created_at AS "createdAt"';
 
 function toEvent(row: EventRow): AttendanceEvent {
   return { ...row, receivedAt: row.receivedAt.toISOString() };
@@ -28,6 +46,10 @@ function toEvent(row: EventRow): AttendanceEvent {
 
 function toEmployee({ payKind, payRate, ...employee }: EmployeeRow): Employee {
   return { ...employee, payPolicy: { kind: payKind, rate: payRate } };
+}
+
+function toAdvance(row: SalaryAdvanceRow): SalaryAdvance {
+  return { ...row, createdAt: row.createdAt.toISOString() };
 }
 
 export async function transaction<T>(
@@ -96,27 +118,36 @@ export async function assertDemoDatabase(pool: Pool, client: PoolClient | Pool =
 export async function assertRuntimeSchema(pool: Pool, client: PoolClient | Pool = pool): Promise<void> {
   await assertDemoDatabase(pool, client);
   await client.query(
-    'SELECT a.username, s.token_digest, c.display_name, c.preferred_locale, c.accent, c.version, b.version, ' +
+    'SELECT a.username, s.token_digest, c.display_name, c.preferred_locale, c.accent, c.timezone, c.max_shift_hours, c.version, b.version, ' +
     'd.id, d.company_id, d.name, d.version, e.department_id, e.job_title, e.version, ' +
     'h.id, h.company_id, h.actor_username, h.entity_type, h.entity_id, h.action, ' +
-    'h.occurred_at, h.resulting_version, h.changed_fields ' +
+    'h.occurred_at, h.resulting_version, h.changed_fields, ' +
+    'sa.id, sa.company_id, sa.employee_id, sa.payroll_month, sa.amount, sa.note, sa.created_by, sa.created_at ' +
     'FROM dawam_demo.auth_accounts a CROSS JOIN dawam_demo.auth_sessions s CROSS JOIN dawam_demo.companies c ' +
     'CROSS JOIN dawam_demo.branches b CROSS JOIN dawam_demo.departments d CROSS JOIN dawam_demo.employees e ' +
-    'CROSS JOIN dawam_demo.hr_audit h LIMIT 0',
+    'CROSS JOIN dawam_demo.hr_audit h CROSS JOIN dawam_demo.salary_advances sa LIMIT 0',
   );
   const { rows: [row] } = await client.query<{ ready: boolean }>(`
     SELECT NOT EXISTS (
       SELECT 1 FROM (VALUES
         ('companies', 'hr_company_locale', 'c'), ('companies', 'hr_company_accent', 'c'),
-        ('companies', 'hr_company_version', 'c'), ('branches', 'hr_branch_version', 'c'),
+        ('companies', 'hr_company_version', 'c'), ('companies', 'company_timezone_valid', 'c'),
+        ('companies', 'company_max_shift_hours', 'c'), ('branches', 'hr_branch_version', 'c'),
         ('departments', 'hr_department_version', 'c'), ('departments', 'departments_pkey', 'p'),
         ('departments', 'departments_company_id_fkey', 'f'),
         ('employees', 'hr_employee_version', 'c'), ('employees', 'hr_employee_department', 'f'),
+        ('employees', 'employees_pay_policy_check', 'c'),
         ('auth_accounts', 'hr_account_actor', 'u'), ('hr_audit', 'hr_audit_actor', 'f'),
         ('hr_audit', 'hr_audit_entity_version', 'u'), ('hr_audit', 'hr_audit_entity', 'c'),
         ('hr_audit', 'hr_audit_action', 'c'), ('hr_audit', 'hr_audit_version', 'c'),
         ('hr_audit', 'hr_audit_fields', 'c'),
-        ('attendance_events', 'attendance_employee_client_event', 'u')
+        ('attendance_events', 'attendance_employee_client_event', 'u'),
+        ('salary_advances', 'salary_advances_pkey', 'p'),
+        ('salary_advances', 'salary_advances_month_check', 'c'),
+        ('salary_advances', 'salary_advances_amount_check', 'c'),
+        ('salary_advances', 'salary_advances_note_check', 'c'),
+        ('salary_advances', 'salary_advances_employee_fkey', 'f'),
+        ('salary_advances', 'salary_advances_actor_fkey', 'f')
       ) AS required(table_name, constraint_name, kind)
       WHERE NOT EXISTS (
         SELECT 1 FROM pg_constraint
@@ -147,14 +178,20 @@ export async function migrateDemoDatabase(pool: Pool): Promise<void> {
 export async function applyDemoMigrations(pool: Pool, client: PoolClient): Promise<void> {
   await assertDemoDatabase(pool, client);
   await client.query('SELECT pg_advisory_xact_lock(118005713)');
-  for (const file of ['001_demo.sql', '002_auth.sql', '003_core_hr.sql', '004_attendance_scope.sql']) {
+  for (const file of [
+    '001_demo.sql',
+    '002_auth.sql',
+    '003_core_hr.sql',
+    '004_attendance_scope.sql',
+    '005_mvp_003_policies_and_payroll.sql',
+  ]) {
     await client.query(await readFile(new URL('../migrations/' + file, import.meta.url), 'utf8'));
   }
   for (const tenant of tenants) {
     const displayName = tenant.id === 'company-1' ? 'Synthetic Company 1' : 'Synthetic Company 2';
     await client.query(
-      'INSERT INTO dawam_demo.companies (id, display_name, preferred_locale, accent, version) ' +
-      "VALUES ($1, $2, 'ar', 'blue', 1) ON CONFLICT (id) DO NOTHING",
+      'INSERT INTO dawam_demo.companies (id, display_name, preferred_locale, accent, timezone, max_shift_hours, version) ' +
+      "VALUES ($1, $2, 'ar', 'blue', 'Asia/Baghdad', 16, 1) ON CONFLICT (id) DO NOTHING",
       [tenant.id, displayName],
     );
     await client.query(
@@ -177,6 +214,21 @@ export class PostgresRepository implements AttendanceRepository {
 
   constructor(pool: Pool) {
     this.pool = pool;
+  }
+
+  private async readCompanyPolicy(queryable: Pool | PoolClient, companyId: string): Promise<CompanyAttendancePolicy> {
+    const { rows: [row] } = await queryable.query<{ data: { timezone?: string; max_shift_hours?: number } }>(
+      'SELECT to_jsonb(c) AS data FROM dawam_demo.companies c WHERE id = $1',
+      [companyId],
+    );
+    return {
+      timezone: typeof row?.data?.timezone === 'string' ? row.data.timezone : DEFAULT_COMPANY_TIMEZONE,
+      maxShiftHours: typeof row?.data?.max_shift_hours === 'number' ? row.data.max_shift_hours : DEFAULT_MAX_SHIFT_HOURS,
+    };
+  }
+
+  async getCompanyPolicy(companyId: string): Promise<CompanyAttendancePolicy> {
+    return this.readCompanyPolicy(this.pool, companyId);
   }
 
   async listEmployees(companyId: string): Promise<Employee[]> {
@@ -238,7 +290,15 @@ export class PostgresRepository implements AttendanceRepository {
         "WHERE company_id = $1 AND employee_id = $2 AND status = 'ACCEPTED' ORDER BY occurred_at DESC, id DESC LIMIT 1",
         [employee.companyId, input.employeeId],
       );
-      const event = recordEvent(input, latest.rows[0] ? toEvent(latest.rows[0]) : undefined, receivedAt);
+      const latestEvent = latest.rows[0] ? toEvent(latest.rows[0]) : undefined;
+      const policy = await this.readCompanyPolicy(client, employee.companyId);
+      const { event, markPreviousReview } = recordEventDecision(input, latestEvent, receivedAt, policy.maxShiftHours);
+      if (markPreviousReview && latestEvent) {
+        await client.query(
+          "UPDATE dawam_demo.attendance_events SET status = 'REVIEW' WHERE company_id = $1 AND id = $2",
+          [employee.companyId, latestEvent.id],
+        );
+      }
       await client.query(
         'INSERT INTO dawam_demo.attendance_events ' +
         '(id, company_id, branch_id, employee_id, client_event_id, kind, occurred_at, occurred_at_input, source, verification, status, received_at) ' +
@@ -247,6 +307,45 @@ export class PostgresRepository implements AttendanceRepository {
           event.occurredAt, event.source, event.verification, event.status, event.receivedAt],
       );
       return event;
+    });
+  }
+
+  async listSalaryAdvances(companyId: string, employeeId: string, month: string): Promise<SalaryAdvance[]> {
+    const result = await this.pool.query<SalaryAdvanceRow>(
+      'SELECT ' + advanceColumns +
+      ' FROM dawam_demo.salary_advances WHERE company_id = $1 AND employee_id = $2 AND payroll_month = $3 ' +
+      'ORDER BY created_at ASC, id ASC',
+      [companyId, employeeId, month],
+    );
+    return result.rows.map(toAdvance);
+  }
+
+  async createSalaryAdvance(
+    companyId: string,
+    actorId: string,
+    input: SalaryAdvanceInput,
+    createdAt: Date,
+  ): Promise<SalaryAdvance> {
+    return transaction(this.pool, async (client) => {
+      const actorCheck = await client.query(
+        'SELECT username FROM dawam_demo.auth_accounts ' +
+        "WHERE company_id = $1 AND username = $2 AND enabled AND role IN ('admin', 'accountant') FOR SHARE",
+        [companyId, actorId],
+      );
+      if (actorCheck.rowCount !== 1) throw new ApiError(403, 'FORBIDDEN', 'This action is not allowed.');
+      const empCheck = await client.query(
+        'SELECT id FROM dawam_demo.employees WHERE company_id = $1 AND id = $2 FOR KEY SHARE',
+        [companyId, input.employeeId],
+      );
+      if (empCheck.rowCount !== 1) throw new ApiError(403, 'FORBIDDEN', 'This account cannot access this resource.');
+      const { rows: [row] } = await client.query<SalaryAdvanceRow>(
+        'INSERT INTO dawam_demo.salary_advances ' +
+        '(id, company_id, employee_id, payroll_month, amount, note, created_by, created_at) ' +
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ' + advanceColumns,
+        [randomUUID(), companyId, input.employeeId, input.month, input.amount, input.note, actorId, createdAt.toISOString()],
+      );
+      if (!row) throw new Error('Expected one salary advance insert result.');
+      return toAdvance(row);
     });
   }
 }
@@ -301,6 +400,21 @@ export class PostgresAuthRepository implements AuthRepository {
 
   constructor(pool: Pool) {
     this.pool = pool;
+  }
+
+  private async readCompanyPolicy(queryable: Pool | PoolClient, companyId: string): Promise<CompanyAttendancePolicy> {
+    const { rows: [row] } = await queryable.query<{ data: { timezone?: string; max_shift_hours?: number } }>(
+      'SELECT to_jsonb(c) AS data FROM dawam_demo.companies c WHERE id = $1',
+      [companyId],
+    );
+    return {
+      timezone: typeof row?.data?.timezone === 'string' ? row.data.timezone : DEFAULT_COMPANY_TIMEZONE,
+      maxShiftHours: typeof row?.data?.max_shift_hours === 'number' ? row.data.max_shift_hours : DEFAULT_MAX_SHIFT_HOURS,
+    };
+  }
+
+  async getCompanyPolicy(companyId: string): Promise<CompanyAttendancePolicy> {
+    return this.readCompanyPolicy(this.pool, companyId);
   }
 
   async insertAccount(account: SeedAccount, password: PasswordVerifier): Promise<boolean> {

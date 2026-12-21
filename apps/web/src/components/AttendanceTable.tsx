@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { AttendanceEvent, EmployeeSummary, Role } from '../api/types';
-import { formatUtcDateTime } from '../utils/format';
+import { formatDateTimeInZone } from '../utils/format';
 
 interface AttendanceTableProps {
   role: Role;
   events: AttendanceEvent[];
   employees: EmployeeSummary[];
+  timezone?: string;
   loading: boolean;
   onRefresh: () => Promise<void>;
 }
@@ -14,6 +15,7 @@ export function AttendanceTable({
   role,
   events,
   employees,
+  timezone = 'Asia/Baghdad',
   loading,
   onRefresh,
 }: AttendanceTableProps) {
@@ -90,7 +92,7 @@ export function AttendanceTable({
               <tr>
                 <th>الموظف</th>
                 <th>النوع</th>
-                <th>وقت الحدث (UTC)</th>
+                <th>وقت الحدث ({timezone})</th>
                 <th>المصدر والتحقق</th>
                 <th>الحالة</th>
                 <th>معرف العميل</th>
@@ -103,7 +105,7 @@ export function AttendanceTable({
                   <td>
                     <strong>{ev.kind}</strong>
                   </td>
-                  <td>{formatUtcDateTime(ev.occurredAt)}</td>
+                  <td>{formatDateTimeInZone(ev.occurredAt, timezone)}</td>
                   <td>
                     {ev.source} · {ev.verification}
                   </td>

@@ -22,9 +22,11 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
   const repository = new PostgresRepository(pool);
   const secondRepository = new PostgresRepository(secondPool);
   const auth = new PostgresAuthRepository(pool);
-  const app = createApp(repository, auth, { hr: new PostgresHrRepository(pool) });
+  let testNow = new Date('2026-12-11T07:00:00Z');
+  const clock = () => testNow;
+  const app = createApp(repository, auth, { hr: new PostgresHrRepository(pool), now: clock });
   const secondAuth = new PostgresAuthRepository(secondPool);
-  const secondApp = createApp(secondRepository, secondAuth, { hr: new PostgresHrRepository(secondPool) });
+  const secondApp = createApp(secondRepository, secondAuth, { hr: new PostgresHrRepository(secondPool), now: clock });
   t.after(async () => {
     await Promise.all([app.close(), secondApp.close()]);
     await Promise.all([pool.end(), secondPool.end()]);
@@ -47,11 +49,11 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
     await rollBackProbe(pool, async (client) => {
       await applyDemoMigrations(pool, client);
       const { rows } = await client.query(
-        'SELECT id, display_name, preferred_locale, accent, version FROM dawam_demo.companies ORDER BY id',
+        'SELECT id, display_name, preferred_locale, accent, timezone, max_shift_hours, version FROM dawam_demo.companies ORDER BY id',
       );
       assert.deepEqual(rows, [
-        { id: 'company-1', display_name: 'Synthetic Company 1', preferred_locale: 'ar', accent: 'blue', version: 1 },
-        { id: 'company-2', display_name: 'Synthetic Company 2', preferred_locale: 'ar', accent: 'blue', version: 1 },
+        { id: 'company-1', display_name: 'Synthetic Company 1', preferred_locale: 'ar', accent: 'blue', timezone: 'Asia/Baghdad', max_shift_hours: 16, version: 1 },
+        { id: 'company-2', display_name: 'Synthetic Company 2', preferred_locale: 'ar', accent: 'blue', timezone: 'Asia/Baghdad', max_shift_hours: 16, version: 1 },
       ]);
       await client.query('SAVEPOINT schema_probe');
       await client.query('ALTER TABLE dawam_demo.attendance_events DROP CONSTRAINT attendance_employee_client_event');
@@ -204,6 +206,7 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
   const restartPool = createDemoPool(url, true);
   const restarted = createApp(new PostgresRepository(restartPool), new PostgresAuthRepository(restartPool), {
     hr: new PostgresHrRepository(restartPool),
+    now: clock,
   });
   t.after(async () => { await restarted.close(); await restartPool.end(); });
   const resumed = await me(restarted, active.cookie);
@@ -275,6 +278,69 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
   await t.test('Core HR HTTP uses PostgreSQL for bound reads, tenant writes, and atomic versioned audit', async () => {
     await assertHrHttp(pool, app, secondApp);
   });
+
+  await t.test('MVP-003 PostgreSQL policies, daily payroll, and salary advances', async () => {
+    const adminSession = await signIn(app, 'admin');
+    const admin = hrHeaders(adminSession);
+    const companyBefore = (await app.inject({ url: api + '/hr/company', headers: admin })).json();
+    assert.equal(companyBefore.timezone, 'Asia/Baghdad');
+    assert.equal(companyBefore.maxShiftHours, 16);
+
+    const updatedCompany = await app.inject({
+      method: 'POST',
+      url: api + '/hr/company/update',
+      headers: admin,
+      payload: {
+        displayName: companyBefore.displayName,
+        preferredLocale: companyBefore.preferredLocale,
+        accent: companyBefore.accent,
+        timezone: 'Asia/Baghdad',
+        maxShiftHours: 10,
+        version: companyBefore.version,
+      },
+    });
+    assert.equal(updatedCompany.statusCode, 200);
+    assert.equal(updatedCompany.json().maxShiftHours, 10);
+
+    // Set employee-2 to daily policy in DB and record an accepted shift + a >10h REVIEW shift + an >24h offline punch
+    await pool.query(
+      "UPDATE dawam_demo.employees SET pay_policy = 'daily', pay_rate = 35000 WHERE company_id = 'company-1' AND id = 'employee-2'",
+    );
+    testNow = new Date('2026-12-18T18:00:00Z');
+    assert.equal((await capture(app, 'employee-2', punch({
+      employeeId: 'employee-2', clientEventId: 'pg-daily-in', kind: 'IN', occurredAt: '2026-12-18T06:00:00Z',
+    }))).json().status, 'ACCEPTED');
+    assert.equal((await capture(app, 'employee-2', punch({
+      employeeId: 'employee-2', clientEventId: 'pg-daily-out', kind: 'OUT', occurredAt: '2026-12-18T14:00:00Z',
+    }))).json().status, 'ACCEPTED');
+    assert.equal((await capture(app, 'employee-2', punch({
+      employeeId: 'employee-2', clientEventId: 'pg-offline-25h', kind: 'IN', occurredAt: '2026-12-17T16:00:00Z',
+    }))).json().status, 'REVIEW');
+
+    const createdAdvance = await app.inject({
+      method: 'POST',
+      url: api + '/payroll/advances',
+      headers: admin,
+      payload: { employeeId: 'employee-2', month: '2026-12', amount: 12_000, note: 'سلفة ميدانية' },
+    });
+    assert.equal(createdAdvance.statusCode, 201);
+    assert.equal(createdAdvance.json().amount, 12_000);
+
+    const dailyPreviewResponse = await app.inject({
+      url: api + '/payroll/preview?employeeId=employee-2&month=2026-12',
+      headers: admin,
+    });
+    assert.equal(dailyPreviewResponse.statusCode, 200);
+    const dailyPreview = dailyPreviewResponse.json();
+    assert.equal(dailyPreview.previewOnly, true);
+    assert.equal(dailyPreview.timezone, 'Asia/Baghdad');
+    assert.equal(dailyPreview.policy, 'daily');
+    assert.equal(dailyPreview.workedDays, 1);
+    assert.equal(dailyPreview.baseAmount, 35_000);
+    assert.equal(dailyPreview.advancesAmount, 12_000);
+    assert.equal(dailyPreview.adjustmentsAmount, -12_000);
+    assert.equal(dailyPreview.totalAmount, 23_000);
+  });
 });
 
 async function assertFreshDatabase(pool: Pool): Promise<void> {
@@ -298,12 +364,15 @@ async function assertHrRepository(pool: Pool, secondPool: Pool): Promise<void> {
   const page = { page: 1, pageSize: 25 };
   const missing = { statusCode: 404, code: 'RESOURCE_NOT_FOUND', message: 'The requested resource was not found.' };
   assert.deepEqual(await hr.getCompany(otherAdmin.companyId), {
-    id: 'company-2', displayName: 'Synthetic Company 2', preferredLocale: 'ar', accent: 'blue', version: 1,
+    id: 'company-2', displayName: 'Synthetic Company 2', preferredLocale: 'ar', accent: 'blue',
+    timezone: 'Asia/Baghdad', maxShiftHours: 16, version: 1,
   });
   const changes = { displayName: 'شركة تجريبية', preferredLocale: 'en', accent: 'teal', version: 1 } as const;
   await assert.rejects(hr.updateCompany({ ...admin, id: otherAdmin.id }, changes), { code: 'FORBIDDEN' });
   const company = await hr.updateCompany(admin, changes);
-  assert.deepEqual(company, { id: admin.companyId, ...changes, version: 2 });
+  assert.deepEqual(company, {
+    id: admin.companyId, ...changes, timezone: 'Asia/Baghdad', maxShiftHours: 16, version: 2,
+  });
   assert.deepEqual(await hr.updateCompany(admin, { ...changes, version: 2 }), company);
   await assert.rejects(hr.updateCompany(admin, changes), { code: 'VERSION_CONFLICT' });
 

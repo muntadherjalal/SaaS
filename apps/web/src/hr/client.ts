@@ -161,6 +161,8 @@ export function createHrClient(api: DawamApi): HrClient {
             displayName: input.displayName,
             preferredLocale: input.preferredLocale,
             accent: input.accent,
+            ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
+            ...(input.maxShiftHours !== undefined ? { maxShiftHours: input.maxShiftHours } : {}),
             version: input.version,
           }),
         },

@@ -893,6 +893,14 @@ describe('Dawam V2-002 App', () => {
             ),
           );
         }
+        if (url.startsWith('/api/v1/payroll/advances')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ advances: [], totalAmount: 0 }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
+        }
         if (url === '/api/v1/hr/company') {
           return Promise.resolve(
             new Response(
@@ -901,6 +909,8 @@ describe('Dawam V2-002 App', () => {
                 displayName: 'شركة دوام التجريبية ١',
                 preferredLocale: 'ar',
                 accent: 'blue',
+                timezone: 'Asia/Baghdad',
+                maxShiftHours: 16,
                 version: 1,
               }),
               { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -996,6 +1006,14 @@ describe('Dawam V2-002 App', () => {
             ),
           );
         }
+        if (url.startsWith('/api/v1/payroll/advances')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ advances: [], totalAmount: 0 }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
+        }
         if (url === '/api/v1/hr/company') {
           return Promise.resolve(
             new Response(
@@ -1004,6 +1022,8 @@ describe('Dawam V2-002 App', () => {
                 displayName: 'شركة دوام التجريبية ١',
                 preferredLocale: 'ar',
                 accent: 'blue',
+                timezone: 'Asia/Baghdad',
+                maxShiftHours: 16,
                 version: 1,
               }),
               { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -1116,7 +1136,7 @@ describe('Dawam V2-002 App', () => {
     expect(await screen.findByRole('heading', { name: /سجل الحضور على الخادم/ })).toBeInTheDocument();
     expect(await screen.findByTestId('payroll-preview-scope')).toBeInTheDocument();
     expect(screen.getByText('seed-1-in')).toBeInTheDocument();
-    expect(screen.getAllByText(formatIqd(950000)).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(formatIqd(900000)).length).toBeGreaterThanOrEqual(1);
 
     // Go offline -> attendance rows and payroll amounts must disappear immediately from DOM.
     Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
@@ -1127,7 +1147,7 @@ describe('Dawam V2-002 App', () => {
     expect(await screen.findByText(/بيانات الموارد البشرية مقفلة مؤقتاً/)).toBeInTheDocument();
     expect(screen.queryByText('seed-1-in')).not.toBeInTheDocument();
     expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
-    expect(screen.queryByText(formatIqd(950000))).not.toBeInTheDocument();
+    expect(screen.queryByText(formatIqd(900000))).not.toBeInTheDocument();
 
     // Reconnecting online keeps protected data locked until explicit /me verification.
     Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
@@ -1227,7 +1247,7 @@ describe('Dawam V2-002 App', () => {
     const scopeEl = await screen.findByTestId('payroll-preview-scope');
     expect(scopeEl).toHaveTextContent('employee-1');
     expect(scopeEl).toHaveTextContent('2026-12');
-    expect(screen.getAllByText(formatIqd(950000)).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(formatIqd(900000)).length).toBeGreaterThanOrEqual(1);
 
     // Intercept next payrollPreview so we can verify previous employee's salary is cleared immediately while loading.
     let resolveEmp2!: (v: Awaited<ReturnType<DawamApi['payrollPreview']>>) => void;
@@ -1240,8 +1260,8 @@ describe('Dawam V2-002 App', () => {
 
     await user.selectOptions(screen.getByLabelText('الموظف'), 'employee-2');
 
-    // employee-1's 950,000 IQD must NOT remain displayed under employee-2!
-    expect(screen.queryByText(formatIqd(950000))).not.toBeInTheDocument();
+    // employee-1's 900,000 IQD must NOT remain displayed under employee-2!
+    expect(screen.queryByText(formatIqd(900000))).not.toBeInTheDocument();
     expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
     await waitFor(() => {
       expect(resolveEmp2).toBeDefined();
@@ -1353,5 +1373,56 @@ describe('Dawam V2-002 App', () => {
     expect(remaining).toHaveLength(1);
     expect(remaining[0].clientEventId).toBe(pending.clientEventId);
     expect(remaining[0].status).toBe('pending');
+  });
+
+  it('MVP-003: displays daily payroll preview, records and deducts salary advances, and edits company timezone & max shift hours', async () => {
+    const api = new FixtureDawamApi('admin');
+    api.setEmployeePayPolicyForTest('employee-1', 'daily', 50_000);
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('mvp003-admin')} />);
+
+    // Preview-only badge, Asia/Baghdad timezone default, daily policy with 1 worked day = 50,000 IQD
+    expect(await screen.findByText('يومي')).toBeInTheDocument();
+    expect(screen.getByText('معاينة فقط')).toBeInTheDocument();
+    expect(screen.getByText(/وقت الحدث \(Asia\/Baghdad\)/)).toBeInTheDocument();
+    expect(screen.getAllByText(formatIqd(50_000)).length).toBeGreaterThanOrEqual(1);
+
+    // Record a 15,000 IQD salary advance and verify immediate deduction in preview (50,000 - 15,000 = 35,000)
+    await user.type(screen.getByLabelText(/مبلغ السلفة/), '15000');
+    await user.type(screen.getByLabelText(/ملاحظة/), 'سلفة تشغيلية');
+    await user.click(screen.getByRole('button', { name: 'تسجيل سلفة' }));
+
+    expect(await screen.findByText('سلفة تشغيلية')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getAllByText(formatIqd(35_000)).length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Update company timezone and maxShiftHours in Company Settings
+    await user.click(screen.getAllByRole('button', { name: 'إعدادات الشركة' })[0]);
+    const tzInput = await screen.findByLabelText(/المنطقة الزمنية للشركة/);
+    const maxShiftInput = screen.getByLabelText(/الحد الأقصى للوردية/);
+    expect((tzInput as HTMLInputElement).value).toBe('Asia/Baghdad');
+    expect((maxShiftInput as HTMLInputElement).value).toBe('16');
+
+    await user.clear(tzInput);
+    await user.type(tzInput, 'Asia/Riyadh');
+    await user.clear(maxShiftInput);
+    await user.type(maxShiftInput, '12');
+    await user.click(screen.getByRole('button', { name: 'حفظ التغييرات' }));
+    expect(await screen.findByText('تم حفظ إعدادات عرض الشركة بنجاح.')).toBeInTheDocument();
+
+    // Return to Attendance & Payroll and verify table uses updated company timezone
+    await user.click(screen.getByRole('button', { name: 'الحضور والرواتب' }));
+    expect(await screen.findByText(/وقت الحدث \(Asia\/Riyadh\)/)).toBeInTheDocument();
+  });
+
+  it('MVP-003: renders employee salary advances read-only without add-advance controls', async () => {
+    const api = new FixtureDawamApi('employee-1');
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('mvp003-employee-advances')} />);
+
+    expect(await screen.findByText('معاينة فقط')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'تسجيل سلفة' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/مبلغ السلفة/)).not.toBeInTheDocument();
   });
 });

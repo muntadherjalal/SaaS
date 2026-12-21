@@ -1,5 +1,5 @@
 import type { Principal } from '../auth.ts';
-import { ApiError } from '../domain.ts';
+import { ApiError, isValidMaxShiftHours, isValidTimeZone } from '../domain.ts';
 import type { CompanyUpdate, EmployeeListQuery, EmployeeUpdate, ListQuery, OrganizationCreate, OrganizationUpdate } from './types.ts';
 
 const unsafeText = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u;
@@ -127,12 +127,44 @@ function version(value: unknown): number {
   return value;
 }
 
+function optionalBodyFields(
+  body: unknown,
+  requiredKeys: readonly string[],
+  optionalKeys: readonly string[],
+): Record<string, unknown> {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) invalid();
+  const keys = Object.keys(body);
+  if (!requiredKeys.every((key) => Object.hasOwn(body, key))) invalid();
+  if (!keys.every((key) => requiredKeys.includes(key) || optionalKeys.includes(key))) invalid();
+  return body as Record<string, unknown>;
+}
+
 export function companyUpdate(body: unknown): CompanyUpdate {
-  const fields = bodyFields(body, ['displayName', 'preferredLocale', 'accent', 'version']);
+  const fields = optionalBodyFields(
+    body,
+    ['displayName', 'preferredLocale', 'accent', 'version'],
+    ['timezone', 'maxShiftHours'],
+  );
   const { preferredLocale, accent } = fields;
   if ((preferredLocale !== 'en' && preferredLocale !== 'ar') ||
       (accent !== 'blue' && accent !== 'teal' && accent !== 'purple' && accent !== 'amber')) invalid();
-  return { displayName: text(fields.displayName), preferredLocale, accent, version: version(fields.version) };
+  const result: CompanyUpdate = {
+    displayName: text(fields.displayName),
+    preferredLocale,
+    accent,
+    version: version(fields.version),
+  };
+  if (Object.hasOwn(fields, 'timezone')) {
+    if (typeof fields.timezone !== 'string' || unsafeText.test(fields.timezone) || !isValidTimeZone(fields.timezone.trim())) {
+      invalid();
+    }
+    result.timezone = fields.timezone.trim();
+  }
+  if (Object.hasOwn(fields, 'maxShiftHours')) {
+    if (!isValidMaxShiftHours(fields.maxShiftHours)) invalid();
+    result.maxShiftHours = fields.maxShiftHours;
+  }
+  return result;
 }
 
 export function organizationCreate(body: unknown): OrganizationCreate {

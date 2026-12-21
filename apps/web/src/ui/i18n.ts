@@ -242,6 +242,10 @@ export interface Messages {
   companyDisplayNameLabel: string;
   companyPreferredLocaleLabel: string;
   companyAccentLabel: string;
+  companyTimezoneLabel: string;
+  companyMaxShiftHoursLabel: string;
+  companyValidationTimezone: string;
+  companyValidationMaxShift: string;
   companyAccentBlue: string;
   companyAccentTeal: string;
   companyAccentPurple: string;
@@ -257,7 +261,7 @@ const AR_MESSAGES: Messages = {
   demoRibbonBadge: 'نموذج أولي تجريبي (V4 Core HR)',
   demoRibbonNotice: 'بيانات اصطناعية فقط، بدون بيانات حقيقية أو نشر إنتاجي.',
   footerNote:
-    'دوام V4-002 — نموذج أولي تجريبي ببيانات اصطناعية فقط. التوقيتات بتوقيت UTC والمبالغ بالدينار العراقي (IQD).',
+    'دوام — نموذج أولي تجريبي ببيانات اصطناعية فقط. التوقيتات بتوقيت الشركة (افتراضياً Asia/Baghdad) والمبالغ بالدينار العراقي (IQD).',
 
   onlineStatus: 'الشبكة متصلة',
   offlineStatus: 'غير متصل بالشبكة',
@@ -439,16 +443,20 @@ const AR_MESSAGES: Messages = {
   orgDepartmentRenamedNotice: 'تم تحديث اسم القسم بنجاح.',
 
   companyTitle: 'إعدادات عرض الشركة',
-  companySubtitle: 'تفضيلات العرض الآمنة للشركة الحالية (الاسم الظاهر، اللغة الافتراضية، واللون المميز).',
+  companySubtitle: 'إعدادات الشركة الحالية (الاسم الظاهر، اللغة الافتراضية، اللون المميز، المنطقة الزمنية، والحد الأقصى للوردية).',
   companyDisplayNameLabel: 'الاسم الظاهر للشركة',
   companyPreferredLocaleLabel: 'اللغة الافتراضية للشركة',
   companyAccentLabel: 'اللون المميز المعتمد',
+  companyTimezoneLabel: 'المنطقة الزمنية للشركة',
+  companyMaxShiftHoursLabel: 'الحد الأقصى للوردية (ساعات)',
+  companyValidationTimezone: 'يرجى إدخال منطقة زمنية IANA صالحة (مثل Asia/Baghdad).',
+  companyValidationMaxShift: 'يجب أن يكون الحد الأقصى للوردية عدداً صحيحاً بين 1 و 24 ساعة.',
   companyAccentBlue: 'أزرق (Blue)',
   companyAccentTeal: 'فيروزي (Teal)',
   companyAccentPurple: 'بنفسجي (Purple)',
   companyAccentAmber: 'كهرماني (Amber)',
   companyPreferencesOnlyHint:
-    'هذه الإعدادات تفضيلات عرض فقط ولا تغيّر المنطقة الزمنية (UTC) أو احتسابات الدينار العراقي (IQD). اختيار اللغة الشخصي للمستخدم له الأولوية.',
+    'تُستخدم المنطقة الزمنية (افتراضياً Asia/Baghdad) والحد الأقصى للوردية (افتراضياً 16 ساعة) في قواعد الحضور ومعاينة الرواتب. اختيار اللغة الشخصي للمستخدم له الأولوية.',
   companyLogoUnsupportedHint: 'رفع شعار الشركة غير مدعوم في V4؛ يُعرض الشعار النصي الافتراضي حالياً.',
   companySavedNotice: 'تم حفظ إعدادات عرض الشركة بنجاح.',
 };
@@ -459,7 +467,7 @@ const EN_MESSAGES: Messages = {
   demoRibbonBadge: 'Synthetic Prototype (V4 Core HR)',
   demoRibbonNotice: 'Synthetic data only — no real employee data or production deployment.',
   footerNote:
-    'Dawam V4-002 — synthetic prototype only. Timestamps are UTC and amounts are in Iraqi Dinar (IQD).',
+    'Dawam — synthetic prototype only. Timestamps use company timezone (default Asia/Baghdad) and amounts are in Iraqi Dinar (IQD).',
 
   onlineStatus: 'Online',
   offlineStatus: 'Offline',
@@ -642,16 +650,20 @@ const EN_MESSAGES: Messages = {
   orgDepartmentRenamedNotice: 'Department renamed.',
 
   companyTitle: 'Company Display Settings',
-  companySubtitle: 'Safe display preferences for the current company (name, default locale, and approved accent).',
+  companySubtitle: 'Company settings (name, default locale, accent, timezone, and max shift hours).',
   companyDisplayNameLabel: 'Company Display Name',
   companyPreferredLocaleLabel: 'Default Company Language',
   companyAccentLabel: 'Approved Accent Preset',
+  companyTimezoneLabel: 'Company Timezone',
+  companyMaxShiftHoursLabel: 'Max Shift Hours',
+  companyValidationTimezone: 'Please enter a valid IANA timezone (e.g. Asia/Baghdad).',
+  companyValidationMaxShift: 'Max shift hours must be an integer between 1 and 24.',
   companyAccentBlue: 'Blue',
   companyAccentTeal: 'Teal',
   companyAccentPurple: 'Purple',
   companyAccentAmber: 'Amber',
   companyPreferencesOnlyHint:
-    'Display preferences only — they do not alter UTC timestamps or IQD payroll calculations. Personal language override takes precedence.',
+    'Company timezone (default Asia/Baghdad) and max shift hours (default 16h) govern attendance review and payroll preview. Personal language override takes precedence.',
   companyLogoUnsupportedHint: 'Company logo upload is not supported in V4; working wordmark/initials are shown.',
   companySavedNotice: 'Company display settings saved.',
 };

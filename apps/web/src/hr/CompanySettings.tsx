@@ -4,10 +4,17 @@ import { Role } from '../api/types';
 import { Messages } from '../ui/i18n';
 import { AlertBanner, Card, EmptyState, StatusPill } from '../ui/primitives';
 import {
+  COMMON_TIMEZONES,
+  DEFAULT_COMPANY_TIMEZONE,
+  DEFAULT_MAX_SHIFT_HOURS,
   HrAccent,
   HrLocale,
+  MAX_MAX_SHIFT_HOURS,
   MAX_TEXT_CODE_POINTS,
+  MIN_MAX_SHIFT_HOURS,
   TextValidationFailure,
+  isValidMaxShiftHours,
+  isValidTimeZone,
   validateRequiredText,
 } from './types';
 import { HrController } from './useHr';
@@ -51,6 +58,8 @@ export function CompanySettings({ messages, role, hr, isOnline }: CompanySetting
   const [displayName, setDisplayName] = useState('');
   const [preferredLocale, setPreferredLocale] = useState<HrLocale>('ar');
   const [accent, setAccent] = useState<HrAccent>('blue');
+  const [timezone, setTimezone] = useState<string>(DEFAULT_COMPANY_TIMEZONE);
+  const [maxShiftHours, setMaxShiftHours] = useState<string>(String(DEFAULT_MAX_SHIFT_HOURS));
   const [busy, setBusy] = useState(false);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [serverError, setServerError] = useState<ApiClientError | null>(null);
@@ -69,6 +78,8 @@ export function CompanySettings({ messages, role, hr, isOnline }: CompanySetting
     setDisplayName(hr.company.displayName);
     setPreferredLocale(hr.company.preferredLocale);
     setAccent(hr.company.accent);
+    setTimezone(hr.company.timezone || DEFAULT_COMPANY_TIMEZONE);
+    setMaxShiftHours(String(hr.company.maxShiftHours ?? DEFAULT_MAX_SHIFT_HOURS));
     setFieldError(null);
     setServerError(null);
   }, [hr.company]);
@@ -87,12 +98,26 @@ export function CompanySettings({ messages, role, hr, isOnline }: CompanySetting
       return;
     }
 
+    const trimmedTimezone = timezone.trim();
+    if (!isValidTimeZone(trimmedTimezone)) {
+      setFieldError(messages.companyValidationTimezone);
+      return;
+    }
+
+    const parsedMaxShift = Number(maxShiftHours);
+    if (!/^\d+$/.test(maxShiftHours.trim()) || !isValidMaxShiftHours(parsedMaxShift)) {
+      setFieldError(messages.companyValidationMaxShift);
+      return;
+    }
+
     setBusy(true);
     try {
       const res = await hr.updateCompany({
         displayName: valid.value,
         preferredLocale,
         accent,
+        timezone: trimmedTimezone,
+        maxShiftHours: parsedMaxShift,
         version: hr.company.version,
       });
       if (res.ok) {
@@ -163,6 +188,14 @@ export function CompanySettings({ messages, role, hr, isOnline }: CompanySetting
           <div className="detail-item">
             <dt>{messages.companyAccentLabel}</dt>
             <dd>{accentLabel(hr.company.accent, messages)}</dd>
+          </div>
+          <div className="detail-item">
+            <dt>{messages.companyTimezoneLabel}</dt>
+            <dd className="mono">{hr.company.timezone || DEFAULT_COMPANY_TIMEZONE}</dd>
+          </div>
+          <div className="detail-item">
+            <dt>{messages.companyMaxShiftHoursLabel}</dt>
+            <dd className="tabular-nums">{hr.company.maxShiftHours ?? DEFAULT_MAX_SHIFT_HOURS}</dd>
           </div>
           <div className="detail-item">
             <dt>{messages.hrVersionLabel}</dt>
@@ -240,6 +273,40 @@ export function CompanySettings({ messages, role, hr, isOnline }: CompanySetting
                 <option value="purple">{messages.companyAccentPurple}</option>
                 <option value="amber">{messages.companyAccentAmber}</option>
               </select>
+            </div>
+          </div>
+
+          <div className="controls-grid">
+            <div className="field">
+              <label htmlFor="hr-company-timezone">{messages.companyTimezoneLabel}</label>
+              <input
+                id="hr-company-timezone"
+                type="text"
+                list="dawam-common-timezones"
+                value={timezone}
+                onChange={(e) => setTimezone(e.target.value)}
+                disabled={busy || locked}
+                maxLength={64}
+              />
+              <datalist id="dawam-common-timezones">
+                {COMMON_TIMEZONES.map((tz) => (
+                  <option key={tz} value={tz} />
+                ))}
+              </datalist>
+            </div>
+
+            <div className="field">
+              <label htmlFor="hr-company-max-shift">{messages.companyMaxShiftHoursLabel}</label>
+              <input
+                id="hr-company-max-shift"
+                type="number"
+                min={MIN_MAX_SHIFT_HOURS}
+                max={MAX_MAX_SHIFT_HOURS}
+                step={1}
+                value={maxShiftHours}
+                onChange={(e) => setMaxShiftHours(e.target.value)}
+                disabled={busy || locked}
+              />
             </div>
           </div>
 

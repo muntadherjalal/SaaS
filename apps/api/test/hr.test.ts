@@ -10,14 +10,31 @@ import { api, host, hrHeaders, origin, signIn } from './helpers.ts';
 
 const prefix = api + '/hr';
 const newId = '00000000-0000-4000-8000-000000000040';
-const company = { displayName: 'Synthetic Company', preferredLocale: 'ar', accent: 'blue', version: 1 } as const;
+const company = {
+  displayName: 'Synthetic Company',
+  preferredLocale: 'ar',
+  accent: 'blue',
+  timezone: 'Asia/Baghdad',
+  maxShiftHours: 16,
+  version: 1,
+} as const;
 const organization = { name: 'Synthetic Unit', version: 1 };
 const profile = { displayName: 'Synthetic Employee', departmentId: null, jobTitle: null, version: 1 };
 
 function setup(t: TestContext, auth = new MemoryAuthRepository()) {
   const hr: HrRepository = {
     async getCompany(id) { return { id, ...company }; },
-    async updateCompany(actor, update) { return { id: actor.companyId, ...update, version: update.version + 1 }; },
+    async updateCompany(actor, update) {
+      return {
+        id: actor.companyId,
+        displayName: update.displayName,
+        preferredLocale: update.preferredLocale,
+        accent: update.accent,
+        timezone: update.timezone ?? company.timezone,
+        maxShiftHours: update.maxShiftHours ?? company.maxShiftHours,
+        version: update.version + 1,
+      };
+    },
     async listOrganization(_companyId, _kind, { page, pageSize }) { return { items: [], total: 0, page, pageSize }; },
     async getOrganization(_companyId, _kind, id) { return { id, ...organization }; },
     async createOrganization(_actor, _kind, input) { return { ...input, version: 1 }; },
@@ -268,11 +285,18 @@ test('HR write bodies require exact fields and preserve canonical Unicode and ex
   const write = (path: string, payload: object) => app.inject({ method: 'POST', url: prefix + path, headers, payload });
   for (const body of [
     { ...company, companyId: 'company-2' }, { ...company, accent: 'red' }, { ...company, preferredLocale: 'es' },
+    { ...company, timezone: 'Invalid/Timezone' }, { ...company, timezone: '' }, { ...company, timezone: 'UTC\n' },
+    { ...company, maxShiftHours: 0 }, { ...company, maxShiftHours: 25 }, { ...company, maxShiftHours: 12.5 },
+    { ...company, maxShiftHours: '16' },
     { ...company, version: '1' }, { ...company, version: 0 }, { ...company, version: 1.5 },
     { ...company, version: 2147483648 }, { ...company, displayName: '' }, { ...company, displayName: '\u0085x' },
     { ...company, displayName: 'x\u202e' }, { ...company, displayName: '😀'.repeat(121) }, { ...company, displayName: '\ud800' },
   ]) errorOf(await write('/company/update', body), 400, 'INVALID_REQUEST');
   assert.equal((await write('/company/update', { ...company, displayName: '😀'.repeat(120) })).statusCode, 200);
+  const policyUpdated = await write('/company/update', { ...company, timezone: 'UTC', maxShiftHours: 12 });
+  assert.equal(policyUpdated.statusCode, 200);
+  assert.equal(policyUpdated.json().timezone, 'UTC');
+  assert.equal(policyUpdated.json().maxShiftHours, 12);
   for (const body of [
     { id: 'test-branch', name: 'branch' }, { id: 'ABCDEF00-0000-4000-8000-000000000040', name: 'branch' },
     { id: newId.replace('-4000-', '-5000-'), name: 'branch' }, { id: newId, name: false }, { id: newId, name: 'branch', version: 1 },

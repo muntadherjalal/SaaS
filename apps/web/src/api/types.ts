@@ -65,21 +65,48 @@ export interface AttendanceListResponse {
   events: AttendanceEvent[];
 }
 
-export type PayrollPolicy = 'monthly' | 'hourly';
+export type PayrollPolicy = 'monthly' | 'daily' | 'hourly';
+
+export interface SalaryAdvance {
+  id: string;
+  employeeId: string;
+  month: string;
+  amount: number;
+  note: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface SalaryAdvanceInput {
+  employeeId: string;
+  month: string;
+  amount: number;
+  note?: string | null;
+}
+
+export interface SalaryAdvanceListResponse {
+  advances: SalaryAdvance[];
+  totalAmount: number;
+}
 
 export interface PayrollPreview {
   employeeId: string;
   /** YYYY-MM */
   month: string;
+  timezone?: string;
+  previewOnly?: true;
   currency: 'IQD';
   policy: PayrollPolicy;
   /** Integer whole IQD, synthetic. */
   baseAmount: number;
+  /** Integer whole IQD deducted for salary advances. */
+  advancesAmount?: number;
   /** Integer whole IQD, synthetic. */
   adjustmentsAmount: number;
   /** Integer whole IQD, synthetic. */
   totalAmount: number;
   workedMinutes: number;
+  workedDays?: number;
   warnings: string[];
 }
 
@@ -133,6 +160,15 @@ export interface DawamApi {
     month: string,
     options?: ProtectedRequestOptions,
   ): Promise<PayrollPreview>;
+  listSalaryAdvances?(
+    employeeId: string,
+    month: string,
+    options?: ProtectedRequestOptions,
+  ): Promise<SalaryAdvanceListResponse>;
+  createSalaryAdvance?(
+    input: SalaryAdvanceInput,
+    options?: ProtectedRequestOptions,
+  ): Promise<SalaryAdvance>;
   clearSession?(): void;
   advanceSessionGeneration?(options?: { preserveCsrf?: 'none' | 'logout' | 'active' }): number;
   getSessionGeneration?(): number;

@@ -1,14 +1,36 @@
-import { ApiError, compareEvents, recordEvent, replayEvent } from './domain.ts';
-import type { AttendanceEvent, EventInput } from './domain.ts';
+import { randomUUID } from 'node:crypto';
+import {
+  ApiError,
+  compareEvents,
+  DEFAULT_COMPANY_TIMEZONE,
+  DEFAULT_MAX_SHIFT_HOURS,
+  recordEventDecision,
+  replayEvent,
+} from './domain.ts';
+import type {
+  AttendanceEvent,
+  CompanyAttendancePolicy,
+  EventInput,
+  SalaryAdvance,
+  SalaryAdvanceInput,
+} from './domain.ts';
 import { employees } from './fixtures.ts';
 import type { Employee } from './fixtures.ts';
 
 export interface AttendanceRepository {
+  getCompanyPolicy(companyId: string): Promise<CompanyAttendancePolicy>;
   listEmployees(companyId: string): Promise<Employee[]>;
   findEmployee(companyId: string, employeeId: string): Promise<Employee | undefined>;
   listEvents(companyId: string, employeeId?: string): Promise<AttendanceEvent[]>;
   listPayrollEvents(companyId: string, employeeId: string, start: Date, end: Date): Promise<AttendanceEvent[]>;
   capture(employee: Employee, input: EventInput, receivedAt: Date): Promise<AttendanceEvent>;
+  listSalaryAdvances(companyId: string, employeeId: string, month: string): Promise<SalaryAdvance[]>;
+  createSalaryAdvance(
+    companyId: string,
+    actorId: string,
+    input: SalaryAdvanceInput,
+    createdAt: Date,
+  ): Promise<SalaryAdvance>;
 }
 
 export const attendanceHistoryLimit = 500;
@@ -22,12 +44,46 @@ export function checkPayrollEventCount(count: number): void {
 
 export class MemoryRepository implements AttendanceRepository {
   private readonly events = new Map<string, Map<string, Map<string, AttendanceEvent>>>();
+  private readonly policies = new Map<string, CompanyAttendancePolicy>();
+  private readonly advances = new Map<string, SalaryAdvance[]>();
+  private readonly employeeOverrides = new Map<string, Employee>();
+
+  setCompanyPolicy(companyId: string, policy: Partial<CompanyAttendancePolicy>): void {
+    const current = this.policies.get(companyId) ?? {
+      timezone: DEFAULT_COMPANY_TIMEZONE,
+      maxShiftHours: DEFAULT_MAX_SHIFT_HOURS,
+    };
+    this.policies.set(companyId, {
+      timezone: policy.timezone ?? current.timezone,
+      maxShiftHours: policy.maxShiftHours ?? current.maxShiftHours,
+    });
+  }
+
+  setEmployeeForTest(employee: Employee): void {
+    this.employeeOverrides.set(`${employee.companyId}:${employee.id}`, employee);
+  }
+
+  async getCompanyPolicy(companyId: string): Promise<CompanyAttendancePolicy> {
+    return this.policies.get(companyId) ?? {
+      timezone: DEFAULT_COMPANY_TIMEZONE,
+      maxShiftHours: DEFAULT_MAX_SHIFT_HOURS,
+    };
+  }
 
   async listEmployees(companyId: string): Promise<Employee[]> {
-    return employees.filter((employee) => employee.companyId === companyId);
+    const merged = new Map<string, Employee>();
+    for (const employee of employees) {
+      if (employee.companyId === companyId) merged.set(employee.id, employee);
+    }
+    for (const employee of this.employeeOverrides.values()) {
+      if (employee.companyId === companyId) merged.set(employee.id, employee);
+    }
+    return [...merged.values()];
   }
 
   async findEmployee(companyId: string, employeeId: string): Promise<Employee | undefined> {
+    const override = this.employeeOverrides.get(`${companyId}:${employeeId}`);
+    if (override) return override;
     return employees.find((employee) => employee.companyId === companyId && employee.id === employeeId);
   }
 
@@ -80,8 +136,41 @@ export class MemoryRepository implements AttendanceRepository {
         latestAccepted = event;
       }
     }
-    const event = recordEvent(input, latestAccepted, receivedAt);
+    const policy = await this.getCompanyPolicy(employee.companyId);
+    const { event, markPreviousReview } = recordEventDecision(input, latestAccepted, receivedAt, policy.maxShiftHours);
+    if (markPreviousReview && latestAccepted) {
+      employeeEvents.set(latestAccepted.clientEventId, { ...latestAccepted, status: 'REVIEW' });
+    }
     employeeEvents.set(input.clientEventId, event);
     return event;
+  }
+
+  async listSalaryAdvances(companyId: string, employeeId: string, month: string): Promise<SalaryAdvance[]> {
+    const key = `${companyId}:${employeeId}:${month}`;
+    return [...(this.advances.get(key) ?? [])];
+  }
+
+  async createSalaryAdvance(
+    companyId: string,
+    actorId: string,
+    input: SalaryAdvanceInput,
+    createdAt: Date,
+  ): Promise<SalaryAdvance> {
+    const employee = await this.findEmployee(companyId, input.employeeId);
+    if (!employee) throw new ApiError(403, 'FORBIDDEN', 'This account cannot access this resource.');
+    const advance: SalaryAdvance = {
+      id: randomUUID(),
+      employeeId: input.employeeId,
+      month: input.month,
+      amount: input.amount,
+      note: input.note,
+      createdBy: actorId,
+      createdAt: createdAt.toISOString(),
+    };
+    const key = `${companyId}:${input.employeeId}:${input.month}`;
+    const existing = this.advances.get(key) ?? [];
+    existing.push(advance);
+    this.advances.set(key, existing);
+    return advance;
   }
 }
