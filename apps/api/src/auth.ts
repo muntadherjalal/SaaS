@@ -16,18 +16,18 @@ export type Principal = {
 };
 
 export type Credentials = { principal: Principal; enabled: boolean; password: PasswordVerifier };
-export type Session = { principal: Principal; nonce: Buffer };
+export type Session = { principal: Principal; nonce: Buffer; deadlineMs: number };
 export type NewSession = { digest: Buffer; nonce: Buffer; previous: Buffer | undefined };
 
 export interface AuthRepository {
   findCredentials(username: string): Promise<Credentials | undefined>;
   issueSession(credentials: Credentials, session: NewSession): Promise<Principal | undefined>;
   findSession(digest: Buffer): Promise<Session | undefined>;
-  touchSession(digest: Buffer): Promise<Session | undefined>;
+  touchSession(digest: Buffer, expected: Principal): Promise<Session | undefined>;
   revokeSession(digest: Buffer): Promise<boolean>;
 }
 
-export type AuthenticatedSession = { principal: Principal; csrfToken: string };
+export type AuthenticatedSession = { principal: Principal; csrfToken: string; deadlineMs: number; sessionRef: string };
 
 export const cookieName = sessionCookie;
 export const cookieAttributes = 'HttpOnly; SameSite=Strict; Path=/';
@@ -128,8 +128,9 @@ export class AuthService {
           digest: digest(token), nonce, previous: previous && digest(previous),
         });
         if (principal && validPrincipal(principal)) {
+          const session = await this.inspectSession(token);
           outcome = 'success';
-          return { principal, cookie: token.toString('base64url'), csrfToken: csrf(token, nonce).toString('base64url') };
+          return { ...session, cookie: token.toString('base64url') };
         }
       }
       outcome = 'invalid';
@@ -143,13 +144,28 @@ export class AuthService {
     if (!token) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in to continue.');
     const session = requireSession(await this.repository.findSession(digest(token)));
     if (csrfProof) checkCsrf(token, session.nonce, csrfProof.header);
-    return { principal: session.principal, csrfToken: csrf(token, session.nonce).toString('base64url') };
+    return {
+      principal: session.principal,
+      csrfToken: csrf(token, session.nonce).toString('base64url'),
+      deadlineMs: session.deadlineMs,
+      sessionRef: digest(session.nonce).toString('base64url'),
+    };
   }
 
-  async refreshSession(token: Buffer | undefined): Promise<AuthenticatedSession> {
+  async refreshSession(token: Buffer | undefined, expected: AuthenticatedSession): Promise<AuthenticatedSession> {
     if (!token) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in to continue.');
-    const session = requireSession(await this.repository.touchSession(digest(token)));
-    return { principal: session.principal, csrfToken: csrf(token, session.nonce).toString('base64url') };
+    const session = await this.repository.touchSession(digest(token), expected.principal);
+    if (!session) {
+      await this.inspectSession(token);
+      throw new ApiError(409, 'SESSION_SCOPE_CHANGED', 'The signed-in account context has changed.');
+    }
+    requireSession(session);
+    return {
+      principal: session.principal,
+      csrfToken: csrf(token, session.nonce).toString('base64url'),
+      deadlineMs: session.deadlineMs,
+      sessionRef: expected.sessionRef,
+    };
   }
 
   async logout(token: Buffer | undefined, header: string | undefined): Promise<void> {

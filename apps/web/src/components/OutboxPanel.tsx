@@ -26,6 +26,7 @@ export function OutboxPanel({
   onClearSynced,
 }: OutboxPanelProps) {
   const pendingCount = items.filter((i) => i.status === 'pending' || i.status === 'failed').length;
+  const canFlush = pendingCount > 0 || items.some((item) => item.status === 'syncing');
   const syncedCount = items.filter((i) => i.status === 'synced').length;
 
   return (
@@ -44,7 +45,7 @@ export function OutboxPanel({
         <button
           type="button"
           className="btn btn-primary"
-          disabled={syncing || pendingCount === 0}
+          disabled={syncing || !canFlush}
           onClick={() => void onFlushPending()}
         >
           {syncing ? 'جاري المزامنة...' : 'مزامنة المعلق الآن'}

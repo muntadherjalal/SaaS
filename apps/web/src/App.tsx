@@ -27,7 +27,7 @@ import { OwnEmployeeProfile } from './hr/EmployeeProfile';
 import { Workspace } from './hr/Workspace';
 import { HrCompany } from './hr/types';
 import { AcceptedUiSession, useHr } from './hr/useHr';
-import { IndexedDbOutbox, OutboxRecord, OutboxScope } from './outbox/indexedDbOutbox';
+import { DEFAULT_SYNCING_STALE_MS, IndexedDbOutbox, OutboxRecord, OutboxScope } from './outbox/indexedDbOutbox';
 import { AppShell, EmployeeSection, WorkspaceSection } from './ui/Shell';
 import {
   Locale,
@@ -85,32 +85,39 @@ function defaultApiOrigin(): string {
   return 'http://127.0.0.1:5175';
 }
 
-function setPendingLogoutMarker(): boolean {
+function setPendingLogoutMarker(reference: string): boolean {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(PENDING_LOGOUT_STORAGE_KEY, '1');
-      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === '1';
+      window.localStorage.setItem(PENDING_LOGOUT_STORAGE_KEY, reference);
+      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === reference;
     }
     return false;
   } catch {
     return false;
+  }
+}
+
+function pendingLogoutReference(): string | null | undefined {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY);
+    }
+    return undefined;
+  } catch {
+    return undefined;
   }
 }
 
 function readPendingLogoutMarker(): 'present' | 'absent' | 'error' {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === '1' ? 'present' : 'absent';
-    }
-    return 'error';
-  } catch {
-    return 'error';
-  }
+  const reference = pendingLogoutReference();
+  return reference === undefined ? 'error' : reference === null ? 'absent' : 'present';
 }
 
-function clearPendingLogoutMarker(): boolean {
+function clearPendingLogoutMarker(expected?: string | null): boolean {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
+      const current = window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY);
+      if (current !== null && expected !== undefined && current !== expected) return false;
       window.localStorage.removeItem(PENDING_LOGOUT_STORAGE_KEY);
       return window.localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY) === null;
     }
@@ -188,15 +195,17 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   const broadcastRef = useRef<BroadcastChannel | null>(null);
   const hrLockRef = useRef<() => void>(() => {});
   const hrClearRef = useRef<(opts?: { preservePendingWrite?: boolean; markSessionEnded?: boolean }) => void>(() => {});
-  const sessionStartedAtRef = useRef<number | null>(null);
-  const lastActivityAtRef = useRef<number | null>(null);
+  const sessionRef = useRef<string | undefined>(undefined);
+  const pendingLogoutRef = useRef<string | null>(null);
+  const completingLogoutRef = useRef(false);
+  const logoutLockedRef = useRef(false);
   const currentScopeRef = useRef<OutboxScope | null>(null);
   const protectedDataLockedRef = useRef<boolean>(false);
   const wasProtectedDataLockedRef = useRef<boolean>(false);
 
   const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
   const [sessionActor, setSessionActor] = useState<BootstrapActor | null>(null);
-  const [sessionAuthEpoch, setSessionAuthEpoch] = useState<number>(0);
+  const [sessionDeadline, setSessionDeadline] = useState(0);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
   const [loginError, setLoginError] = useState<LoginErrorState | null>(null);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
@@ -211,6 +220,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   const [payroll, setPayroll] = useState<PayrollPreview | null>(null);
   const [payrollEmployeeId, setPayrollEmployeeId] = useState<string>('');
   const [payrollMonth, setPayrollMonth] = useState<string>('2026-12');
+  const payrollSelection = useRef({ employeeId: payrollEmployeeId, month: payrollMonth });
+  const [loadingPayroll, setLoadingPayroll] = useState(false);
   const [outboxItems, setOutboxItems] = useState<OutboxRecord[]>([]);
 
   const [loadingData, setLoadingData] = useState<boolean>(false);
@@ -218,10 +229,10 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   const [apiError, setApiError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  const notifyOtherTabs = useCallback(() => {
+  const notifyOtherTabs = useCallback((type = 'session_changed') => {
     try {
       // Never transmit identity, role, companyId, or token — only an opaque change ping.
-      broadcastRef.current?.postMessage({ type: 'session_changed' });
+      broadcastRef.current?.postMessage({ type });
     } catch {
       // Best-effort only.
     }
@@ -257,6 +268,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     payrollSeqRef.current += 1;
     setEvents([]);
     setPayroll(null);
+    setLoadingPayroll(false);
+    setLoadingData(false);
   }, []);
 
   const clearUiMemoryState = useCallback(() => {
@@ -267,7 +280,11 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     setBootstrap(null);
     setEvents([]);
     setPayroll(null);
+    payrollSelection.current.employeeId = '';
     setPayrollEmployeeId('');
+    setLoadingPayroll(false);
+    setLoadingData(false);
+    setSyncingOutbox(false);
     setOutboxItems([]);
     setApiError(null);
     setStatusNotice(null);
@@ -300,6 +317,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
 
   const lockForPendingLogout = useCallback(
     (durable: boolean, errorMessage: string | null = null) => {
+      if (logoutLockedRef.current) return;
+      logoutLockedRef.current = true;
+      pendingLogoutRef.current = durable ? pendingLogoutReference() ?? null : null;
       const scopeToPurge = currentScopeRef.current;
       bumpSessionGeneration({ preserveCsrf: 'none' });
       hrClearRef.current({ preservePendingWrite: false, markSessionEnded: true });
@@ -314,6 +334,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   );
 
   const enforcePendingLogoutMarker = useCallback((): boolean => {
+    if (logoutLockedRef.current) return true;
     const markerState = readPendingLogoutMarker();
     if (markerState === 'present') {
       lockForPendingLogout(true, null);
@@ -346,30 +367,24 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     [clearSensitiveMemoryState, purgeSyncedOutbox],
   );
 
-  const effectiveIdleMs = sessionTimeouts?.idleMs ?? SESSION_IDLE_TIMEOUT_MS;
-  const effectiveAbsoluteMs = sessionTimeouts?.absoluteMs ?? SESSION_ABSOLUTE_TIMEOUT_MS;
+  const testTimeout = Math.min(sessionTimeouts?.idleMs ?? SESSION_IDLE_TIMEOUT_MS, sessionTimeouts?.absoluteMs ?? SESSION_ABSOLUTE_TIMEOUT_MS);
+  const beginSessionDeadline = useCallback((session: AuthSessionResponse) => {
+    sessionRef.current = session.sessionRef;
+    const remaining = session.deadlineMs === undefined ? testTimeout : session.deadlineMs - Date.now();
+    setSessionDeadline(session.deadlineMonotonicMs ?? performance.now() + remaining);
+  }, [testTimeout]);
 
-  const checkSessionExpiry = useCallback(
-    (nowMs: number = Date.now()): boolean => {
-      if (authStatus !== 'authenticated' || !sessionActor) return false;
-      if (
-        sessionStartedAtRef.current !== null &&
-        nowMs - sessionStartedAtRef.current >= effectiveAbsoluteMs
-      ) {
-        handleAuthFailure('انتهت المدة القصوى للجلسة (8 ساعات). يرجى إعادة تسجيل الدخول.');
-        return true;
-      }
-      if (
-        lastActivityAtRef.current !== null &&
-        nowMs - lastActivityAtRef.current >= effectiveIdleMs
-      ) {
-        handleAuthFailure('انتهت الجلسة بسبب عدم النشاط (30 دقيقة). يرجى إعادة تسجيل الدخول.');
-        return true;
-      }
-      return false;
-    },
-    [authStatus, sessionActor, effectiveAbsoluteMs, effectiveIdleMs, handleAuthFailure],
-  );
+  useEffect(() => api.subscribeSessionDeadline?.((deadline) => {
+    if (acceptedSessionRef.current && !logoutLockedRef.current) {
+      setSessionDeadline((previous) => Math.max(previous, deadline));
+    }
+  }), [api]);
+
+  const checkSessionExpiry = useCallback(() => {
+    if (authStatus !== 'authenticated' || !sessionActor || performance.now() < sessionDeadline) return false;
+    handleAuthFailure('انتهت الجلسة. يرجى إعادة تسجيل الدخول.');
+    return true;
+  }, [authStatus, sessionActor, sessionDeadline, handleAuthFailure]);
 
   const refreshOutbox = useCallback(
     async (scopeOverride?: OutboxScope | null, expectedGen?: number) => {
@@ -381,12 +396,27 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         }
         return;
       }
+      await outbox.recoverInterruptedSyncing(targetScope);
+      if (gen !== sessionGenRef.current) return;
       const items = await outbox.list(targetScope);
       if (gen !== sessionGenRef.current) return;
       setOutboxItems(items);
     },
     [outbox, currentScope],
   );
+
+  useEffect(() => {
+    if (!currentScope) return;
+    const now = Date.now();
+    const nextExpiry = Math.min(...outboxItems.flatMap((item) => {
+      if (item.status !== 'syncing') return [];
+      const deadline = item.claimExpiresAt ? Date.parse(item.claimExpiresAt) : Date.parse(item.updatedAt) + DEFAULT_SYNCING_STALE_MS;
+      return deadline > now ? [deadline] : [];
+    }));
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = window.setTimeout(() => void refreshOutbox(), nextExpiry - now);
+    return () => window.clearTimeout(timer);
+  }, [currentScope, outboxItems, refreshOutbox]);
 
   const buildBoundRequestOptions = useCallback(
     (actor: BootstrapActor, csrfOverride?: string | null): ProtectedRequestOptions => {
@@ -406,6 +436,10 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     (meRes: AuthSessionResponse, expectedActor: BootstrapActor, expectedCsrf: string | null): boolean => {
       if (!isSameActorTuple(meRes.actor, expectedActor)) return false;
       if (expectedCsrf && meRes.csrfToken !== expectedCsrf) return false;
+      if (expectedCsrf && meRes.deadlineMonotonicMs !== undefined) {
+        const deadline = meRes.deadlineMonotonicMs;
+        setSessionDeadline((previous) => Math.max(previous, deadline));
+      }
       return true;
     },
     [],
@@ -420,6 +454,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       let authoritativeSession: AuthSessionResponse;
       if (knownSession) {
         authoritativeSession = {
+          ...knownSession,
           actor: normalizeActor(knownSession.actor),
           csrfToken: knownSession.csrfToken,
         };
@@ -429,6 +464,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
           const freshMe = await api.me();
           if (switchedGen !== sessionGenRef.current) return;
           authoritativeSession = {
+            ...freshMe,
             actor: normalizeActor(freshMe.actor),
             csrfToken: freshMe.csrfToken,
           };
@@ -453,7 +489,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         csrfToken: authoritativeSession.csrfToken,
       };
       setSessionActor(authoritativeSession.actor);
-      setSessionAuthEpoch((n) => n + 1);
+      beginSessionDeadline(authoritativeSession);
       setAuthStatus('authenticated');
       const verifiedScope: OutboxScope = {
         companyId: authoritativeSession.actor.companyId,
@@ -472,7 +508,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         authoritativeSession.csrfToken,
       );
     },
-    [bumpSessionGeneration, clearUiMemoryState, api, handleAuthFailure, resolvedOrigin, refreshOutbox],
+    [bumpSessionGeneration, clearUiMemoryState, api, handleAuthFailure, resolvedOrigin, refreshOutbox, beginSessionDeadline],
   );
 
   const loadProtectedData = useCallback(
@@ -491,6 +527,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         return;
       }
 
+      const paySeq = ++payrollSeqRef.current;
+      setLoadingPayroll(false);
       const boundCsrf = csrfOverride ?? acceptedSessionRef.current?.csrfToken ?? null;
       const reqOpts = buildBoundRequestOptions(activeActor, boundCsrf);
       const isCurrentLoad = () => gen === sessionGenRef.current && seq === legacyDataSeqRef.current;
@@ -507,13 +545,14 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
           return;
         }
 
+        const { employeeId: selectedEmployee, month: selectedMonth } = payrollSelection.current;
         const role = boot.actor.role;
         const ownEmpId = boot.actor.employeeId ?? boot.actor.id;
         const targetEmpId =
           role === 'employee'
             ? ownEmpId
-            : boot.employees.some((e) => e.id === payrollEmployeeId)
-              ? payrollEmployeeId
+            : boot.employees.some((e) => e.id === selectedEmployee)
+              ? selectedEmployee
               : (boot.employees[0]?.id ?? '');
 
         if (role === 'kiosk') {
@@ -525,8 +564,11 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
 
         const [attRes, payRes] = await Promise.all([
           api.listAttendance(reqOpts),
-          targetEmpId && PAYROLL_MONTH_RE.test(payrollMonth)
-            ? api.payrollPreview(targetEmpId, payrollMonth, reqOpts)
+          targetEmpId && PAYROLL_MONTH_RE.test(selectedMonth) && paySeq === payrollSeqRef.current
+            ? api.payrollPreview(targetEmpId, selectedMonth, reqOpts).catch((error: unknown) => {
+                if (error instanceof ApiClientError && error.status === 422) return null;
+                throw error;
+              })
             : Promise.resolve(null),
         ]);
         if (!isCurrentLoad()) return;
@@ -560,14 +602,13 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         }
 
         setBootstrap(boot);
-        if (targetEmpId && targetEmpId !== payrollEmployeeId) {
-          setPayrollEmployeeId(targetEmpId);
-        }
         setEvents(attRes.events);
-        if (payRes && payRes.employeeId === targetEmpId && payRes.month === payrollMonth) {
-          setPayroll(payRes);
-        } else {
-          setPayroll(null);
+        if (paySeq === payrollSeqRef.current) {
+          if (targetEmpId && targetEmpId !== selectedEmployee) {
+            payrollSelection.current.employeeId = targetEmpId;
+            setPayrollEmployeeId(targetEmpId);
+          }
+          setPayroll(payRes?.employeeId === targetEmpId && payRes.month === selectedMonth ? payRes : null);
         }
       } catch (err) {
         if (!isCurrentLoad()) return;
@@ -615,6 +656,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       if (enforcePendingLogoutMarker()) return;
       const gen = sessionGenRef.current;
       const seq = ++payrollSeqRef.current;
+      setLoadingPayroll(false);
       if (!sessionActor || !bootstrap || bootstrap.actor.role === 'kiosk') return;
       if (
         !isOnline ||
@@ -628,8 +670,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       const activeActor = normalizeActor(sessionActor);
       const ownEmpId = activeActor.employeeId ?? activeActor.id;
       const targetId =
-        activeActor.role === 'employee' ? ownEmpId : (overrides?.employeeId ?? payrollEmployeeId);
-      const targetMonth = overrides?.month ?? payrollMonth;
+        activeActor.role === 'employee' ? ownEmpId : (overrides?.employeeId ?? payrollSelection.current.employeeId);
+      const targetMonth = overrides?.month ?? payrollSelection.current.month;
       if (!targetId || !PAYROLL_MONTH_RE.test(targetMonth)) {
         setPayroll(null);
         return;
@@ -638,7 +680,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       const startCsrf = acceptedSessionRef.current?.csrfToken ?? null;
       const isCurrentPayroll = () => gen === sessionGenRef.current && seq === payrollSeqRef.current;
 
-      setLoadingData(true);
+      setLoadingPayroll(true);
       setApiError(null);
       try {
         // Pre-check server authority (actor tuple + CSRF token for A-B-A detection) before dispatching.
@@ -695,7 +737,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         setApiError(formatApiError(err));
       } finally {
         if (isCurrentPayroll()) {
-          setLoadingData(false);
+          setLoadingPayroll(false);
         }
       }
     },
@@ -718,6 +760,8 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   const handleChangePayrollEmployee = useCallback(
     (nextEmployeeId: string) => {
       payrollSeqRef.current += 1;
+      payrollSelection.current.employeeId = nextEmployeeId;
+      setLoadingPayroll(false);
       setPayrollEmployeeId(nextEmployeeId);
       setPayroll(null);
       if (
@@ -727,9 +771,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         isOnline &&
         !protectedDataLockedRef.current &&
         nextEmployeeId &&
-        PAYROLL_MONTH_RE.test(payrollMonth)
+        PAYROLL_MONTH_RE.test(payrollSelection.current.month)
       ) {
-        void refreshPayrollOnly({ employeeId: nextEmployeeId, month: payrollMonth });
+        void refreshPayrollOnly({ employeeId: nextEmployeeId, month: payrollSelection.current.month });
       }
     },
     [authStatus, sessionActor, isOnline, payrollMonth, refreshPayrollOnly],
@@ -738,12 +782,14 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   const handleChangePayrollMonth = useCallback(
     (nextMonth: string) => {
       payrollSeqRef.current += 1;
+      payrollSelection.current.month = nextMonth;
+      setLoadingPayroll(false);
       setPayrollMonth(nextMonth);
       setPayroll(null);
       const activeEmpId =
         sessionActor?.role === 'employee'
           ? (sessionActor.employeeId ?? sessionActor.id)
-          : payrollEmployeeId;
+          : payrollSelection.current.employeeId;
       if (
         authStatus === 'authenticated' &&
         sessionActor &&
@@ -812,78 +858,16 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     }
   }, [authStatus, sessionActor, protectedDataLocked, clearProtectedLegacyData]);
 
-  // Client-side idle (30m) and absolute (8h) expiry timers so an unattended focused tab
-  // always clears protected HR, attendance, and payroll data even without focus/blur events.
   useEffect(() => {
-    if (authStatus !== 'authenticated' || !sessionActor) {
-      sessionStartedAtRef.current = null;
-      lastActivityAtRef.current = null;
-      return undefined;
-    }
-
-    const startedAt = Date.now();
-    sessionStartedAtRef.current = startedAt;
-    lastActivityAtRef.current = startedAt;
-
-    let idleTimerId: number | null = null;
-    const scheduleIdleTimer = () => {
-      if (idleTimerId !== null) {
-        window.clearTimeout(idleTimerId);
-      }
-      const now = Date.now();
-      const remainingAbsolute = Math.max(0, startedAt + effectiveAbsoluteMs - now);
-      const nextDelay = Math.min(effectiveIdleMs, remainingAbsolute);
-      idleTimerId = window.setTimeout(() => {
-        if (Date.now() - startedAt >= effectiveAbsoluteMs - 5) {
-          handleAuthFailure('انتهت المدة القصوى للجلسة (8 ساعات). يرجى إعادة تسجيل الدخول.');
-        } else {
-          handleAuthFailure('انتهت الجلسة بسبب عدم النشاط (30 دقيقة). يرجى إعادة تسجيل الدخول.');
-        }
-      }, nextDelay);
+    if (authStatus !== 'authenticated' || !sessionActor) return;
+    let timer: number;
+    const schedule = () => {
+      if (checkSessionExpiry()) return;
+      timer = window.setTimeout(schedule, Math.max(1, Math.ceil(sessionDeadline - performance.now())));
     };
-
-    const absoluteTimerId = window.setTimeout(() => {
-      handleAuthFailure('انتهت المدة القصوى للجلسة (8 ساعات). يرجى إعادة تسجيل الدخول.');
-    }, effectiveAbsoluteMs);
-
-    scheduleIdleTimer();
-
-    const onActivity = () => {
-      const now = Date.now();
-      if (checkSessionExpiry(now)) return;
-      lastActivityAtRef.current = now;
-      scheduleIdleTimer();
-    };
-
-    const activityEvents: Array<keyof WindowEventMap> = [
-      'pointerdown',
-      'keydown',
-      'touchstart',
-      'input',
-      'change',
-    ];
-    for (const eventName of activityEvents) {
-      window.addEventListener(eventName, onActivity, { capture: true });
-    }
-
-    return () => {
-      if (idleTimerId !== null) {
-        window.clearTimeout(idleTimerId);
-      }
-      window.clearTimeout(absoluteTimerId);
-      for (const eventName of activityEvents) {
-        window.removeEventListener(eventName, onActivity, { capture: true });
-      }
-    };
-  }, [
-    authStatus,
-    sessionActor,
-    sessionAuthEpoch,
-    effectiveIdleMs,
-    effectiveAbsoluteMs,
-    checkSessionExpiry,
-    handleAuthFailure,
-  ]);
+    schedule();
+    return () => window.clearTimeout(timer);
+  }, [authStatus, sessionActor, sessionDeadline, checkSessionExpiry]);
 
   // F05: Fetch safe company display preferences for ALL verified authorized roles
   // (admin, accountant, employee, kiosk) on authentication and after reconnect unlock.
@@ -978,7 +962,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
           return;
         }
 
-        if (summary.attempted > 0) {
+        if (summary.retryAtMs !== undefined) {
+          setStatusNotice('تم إيقاف المزامنة مؤقتاً بسبب حد الطلبات. أعد المحاولة بعد انتهاء المهلة.');
+        } else if (summary.attempted > 0) {
           setStatusNotice(
             `نتيجة المزامنة: ${summary.synced} متزامن (${summary.review} للمراجعة)، ${summary.conflicts} تعارض، ${summary.rejected} مرفوض، ${summary.failed} فشل.`,
           );
@@ -1089,7 +1075,9 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
 
     const markerState = readPendingLogoutMarker();
     if (markerState === 'present') {
+      pendingLogoutRef.current = pendingLogoutReference() ?? null;
       setLogoutLockDurable(true);
+      logoutLockedRef.current = true;
       setAuthStatus('offline_logout_locked');
       return;
     }
@@ -1098,6 +1086,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       setOfflineLogoutError(
         'تعذر الوصول إلى التخزين المحلي للتحقق من حالة القفل؛ تم قفل الواجهة في الذاكرة احتياطياً (غير مضمون الاستمرار بعد إعادة التحميل).',
       );
+      logoutLockedRef.current = true;
       setAuthStatus('offline_logout_locked');
       return;
     }
@@ -1125,7 +1114,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         csrfToken: meRes.csrfToken,
       };
       setSessionActor(normalized);
-      setSessionAuthEpoch((n) => n + 1);
+      beginSessionDeadline(meRes);
       setAuthStatus('authenticated');
       const scope: OutboxScope = {
         companyId: normalized.companyId,
@@ -1161,6 +1150,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     resolvedOrigin,
     refreshOutbox,
     loadProtectedData,
+    beginSessionDeadline,
   ]);
 
   useEffect(() => {
@@ -1169,13 +1159,32 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const unlockAfterPeerLogout = useCallback(() => {
+    if (!logoutLockedRef.current) return;
+    logoutLockedRef.current = false;
+    pendingLogoutRef.current = null;
+    completingLogoutRef.current = false;
+    clearSensitiveMemoryState();
+    setAuthBusy(false);
+    setAuthStatus('unauthenticated');
+  }, [clearSensitiveMemoryState]);
+
   // Best-effort same-origin V4 tab invalidation via BroadcastChannel (no identity or token transmitted).
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return undefined;
     try {
       const ch = new BroadcastChannel(V4_TAB_SIGNAL_CHANNEL);
       broadcastRef.current = ch;
-      ch.onmessage = () => {
+      ch.onmessage = ({ data }) => {
+        if (data?.type === 'logout_pending' || data?.type === 'logout_pending_memory') {
+          const durable = readPendingLogoutMarker() === 'present';
+          if (durable || data.type === 'logout_pending_memory') lockForPendingLogout(durable);
+          return;
+        }
+        if (data?.type === 'logout_completed' && logoutLockedRef.current && readPendingLogoutMarker() !== 'present') {
+          unlockAfterPeerLogout();
+          return;
+        }
         if (enforcePendingLogoutMarker()) {
           return;
         }
@@ -1188,18 +1197,18 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     } catch {
       return undefined;
     }
-  }, [enforcePendingLogoutMarker, reverifyActiveSession]);
+  }, [enforcePendingLogoutMarker, reverifyActiveSession, lockForPendingLogout, unlockAfterPeerLogout]);
 
   // Cross-tab offline logout lock via localStorage storage events (works even without BroadcastChannel).
   useEffect(() => {
     function onStorage(event: StorageEvent) {
       if (event.key !== PENDING_LOGOUT_STORAGE_KEY && event.key !== null) return;
-      if (authStatus === 'offline_logout_locked') return;
-      enforcePendingLogoutMarker();
+      if (readPendingLogoutMarker() === 'absent') unlockAfterPeerLogout();
+      else enforcePendingLogoutMarker();
     }
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [authStatus, enforcePendingLogoutMarker]);
+  }, [enforcePendingLogoutMarker, unlockAfterPeerLogout]);
 
   // Reverify on focus/visibility return to detect cross-tab session changes or connectivity loss.
   useEffect(() => {
@@ -1270,7 +1279,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
         csrfToken: res.csrfToken,
       };
       setSessionActor(normalized);
-      setSessionAuthEpoch((n) => n + 1);
+      beginSessionDeadline(res);
       setAuthStatus('authenticated');
       notifyOtherTabs();
 
@@ -1326,7 +1335,10 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   async function handleLogout() {
     const scopeToPurge = currentScopeRef.current;
     // Persist non-sensitive pending-logout marker BEFORE attempting logout.
-    const markerSaved = setPendingLogoutMarker();
+    const reference = sessionRef.current ?? '1';
+    pendingLogoutRef.current = reference;
+    logoutLockedRef.current = true;
+    const markerSaved = setPendingLogoutMarker(reference);
     setLogoutLockDurable(markerSaved);
     // Synchronize React and HTTP client generations; retain only logout CSRF snapshot.
     const gen = bumpSessionGeneration({ preserveCsrf: 'logout' });
@@ -1335,7 +1347,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
     const purgePromise = purgeSyncedOutbox(scopeToPurge);
     setAuthBusy(true);
     setOfflineLogoutError(null);
-    notifyOtherTabs();
+    notifyOtherTabs(markerSaved ? 'logout_pending' : 'logout_pending_memory');
 
     if (!isOnline) {
       await purgePromise;
@@ -1354,13 +1366,13 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       await api.logout();
       await purgePromise;
       if (gen !== sessionGenRef.current) return;
-      if (markerSaved && !clearPendingLogoutMarker()) {
+      if (markerSaved && !clearPendingLogoutMarker(reference)) {
         setAuthStatus('offline_logout_locked');
         setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
         return;
       }
-      api.advanceSessionGeneration?.({ preserveCsrf: 'none' });
-      setAuthStatus('unauthenticated');
+      unlockAfterPeerLogout();
+      notifyOtherTabs('logout_completed');
       setLoginError(null);
       setLoginNotice('تم تسجيل الخروج وإلغاء الجلسة على الخادم بنجاح.');
     } catch (err) {
@@ -1368,13 +1380,13 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       if (gen !== sessionGenRef.current) return;
       // Only HTTP 401 proves the session is already gone on the server; CSRF_INVALID (403) does NOT.
       if (isSessionRevokedError(err)) {
-        if (markerSaved && !clearPendingLogoutMarker()) {
+        if (markerSaved && !clearPendingLogoutMarker(reference)) {
           setAuthStatus('offline_logout_locked');
           setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
           return;
         }
-        api.advanceSessionGeneration?.({ preserveCsrf: 'none' });
-        setAuthStatus('unauthenticated');
+        unlockAfterPeerLogout();
+        notifyOtherTabs('logout_completed');
         setLoginError(null);
         setLoginNotice('تم إنهاء الجلسة المحلية.');
       } else {
@@ -1394,6 +1406,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
   }
 
   async function handleCompleteOfflineLogout() {
+    if (completingLogoutRef.current || (!logoutLockDurable && !pendingLogoutRef.current)) return;
     setAuthBusy(true);
     setOfflineLogoutError(null);
     if (!isOnline) {
@@ -1402,41 +1415,64 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       return;
     }
 
-    // Start a fresh generation before fetching /me so logout uses a freshly verified CSRF proof.
+    completingLogoutRef.current = true;
+    const durableReference = pendingLogoutReference();
+    if (logoutLockDurable && durableReference === undefined) {
+      setOfflineLogoutError('تعذر التحقق من علامة القفل المحلية.');
+      setAuthBusy(false);
+      completingLogoutRef.current = false;
+      return;
+    }
+    const reference = pendingLogoutRef.current;
+    if (durableReference != null && durableReference !== reference) {
+      setOfflineLogoutError('تغيرت علامة القفل المحلية.');
+      setAuthBusy(false);
+      completingLogoutRef.current = false;
+      return;
+    }
     const gen = bumpSessionGeneration({ preserveCsrf: 'none' });
 
     try {
       // Verify current session and obtain fresh CSRF token before attempting revocation.
       const meRes = await api.me();
       if (gen !== sessionGenRef.current) return;
-      api.adoptSession?.(meRes);
-      await api.logout();
+      const currentReference = pendingLogoutReference();
+      if (currentReference !== durableReference) {
+        if (currentReference === null) unlockAfterPeerLogout();
+        else setOfflineLogoutError('تغيرت علامة القفل المحلية.');
+        return;
+      }
+      const sameSession = reference && reference === meRes.sessionRef;
+      if (sameSession) {
+        api.adoptSession?.(meRes);
+        await api.logout();
+      }
       await purgeSyncedOutbox(null);
       if (gen !== sessionGenRef.current) return;
 
-      if (!clearPendingLogoutMarker()) {
+      if (durableReference != null && !clearPendingLogoutMarker(durableReference)) {
         setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
         return;
       }
       hr.clearHrState({ preservePendingWrite: false });
-      clearSensitiveMemoryState();
-      notifyOtherTabs();
+      unlockAfterPeerLogout();
+      notifyOtherTabs('logout_completed');
       setAuthBusy(false);
       setAuthStatus('unauthenticated');
       setLoginError(null);
-      setLoginNotice('تم تأكيد إلغاء الجلسة على الخادم. يمكنك تسجيل الدخول الآن.');
+      setLoginNotice(sameSession ? 'تم تأكيد إلغاء الجلسة على الخادم. يمكنك تسجيل الدخول الآن.' : 'تم إنهاء القفل المحلي. يمكنك تسجيل الدخول الآن.');
     } catch (err) {
       if (gen !== sessionGenRef.current) return;
       if (isSessionRevokedError(err)) {
         await purgeSyncedOutbox(null);
         if (gen !== sessionGenRef.current) return;
-        if (!clearPendingLogoutMarker()) {
+        if (durableReference != null && !clearPendingLogoutMarker(durableReference)) {
           setOfflineLogoutError('تعذر مسح علامة القفل المحلية من المتصفح.');
           return;
         }
         hr.clearHrState({ preservePendingWrite: false });
-        clearSensitiveMemoryState();
-        notifyOtherTabs();
+        unlockAfterPeerLogout();
+        notifyOtherTabs('logout_completed');
         setAuthBusy(false);
         setAuthStatus('unauthenticated');
         setLoginError(null);
@@ -1446,6 +1482,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       }
     } finally {
       if (gen === sessionGenRef.current) {
+        completingLogoutRef.current = false;
         setAuthBusy(false);
       }
     }
@@ -1685,7 +1722,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
               role={effectiveRole}
               events={events}
               employees={employees}
-              loading={loadingData}
+              loading={loadingData || loadingPayroll}
               onRefresh={() => loadProtectedData(sessionActor)}
             />
 
@@ -1695,7 +1732,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
               selectedEmployeeId={effectivePayrollEmployeeId}
               month={payrollMonth}
               preview={payroll}
-              loading={loadingData}
+              loading={loadingData || loadingPayroll}
               onChangeEmployee={handleChangePayrollEmployee}
               onChangeMonth={handleChangePayrollMonth}
               onRefresh={() => refreshPayrollOnly()}
@@ -1765,7 +1802,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
             <button
               type="button"
               className="btn btn-primary"
-              disabled={authBusy || !isOnline}
+              disabled={authBusy || !isOnline || (!logoutLockDurable && !pendingLogoutRef.current)}
               onClick={() => void handleCompleteOfflineLogout()}
             >
               {authBusy ? messages.offlineLockBusyBtn : messages.offlineLockCompleteBtn}

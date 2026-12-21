@@ -265,7 +265,7 @@ type PrincipalRow = {
 };
 
 type PasswordRow = PrincipalRow & { enabled: boolean; version: number; salt: Buffer; verifier: Buffer };
-type SessionRow = PrincipalRow & { nonce: Buffer };
+type SessionRow = PrincipalRow & { nonce: Buffer; deadline: Date };
 
 const principalColumns =
   'a.username AS id, a.role, a.company_id AS "companyId", b.id AS "branchId", b.name AS "branchName", ' +
@@ -276,6 +276,7 @@ const principalJoins =
   ' LEFT JOIN dawam_demo.employees e ON (e.company_id, e.branch_id, e.id) = (a.company_id, a.branch_id, a.employee_id)';
 const sessionActive =
   "s.expires_at > statement_timestamp() AND s.last_seen_at > statement_timestamp() - interval '30 minutes'";
+const sessionColumns = ", s.csrf_nonce AS nonce, LEAST(s.expires_at, s.last_seen_at + interval '30 minutes') AS deadline";
 const credentialLookup =
   'SELECT ' + principalColumns +
   ', a.enabled, a.password_version AS version, a.password_salt AS salt, a.password_verifier AS verifier' +
@@ -292,7 +293,7 @@ function toPrincipal(row: PrincipalRow): Principal {
 }
 
 function toSession(row: SessionRow | undefined): Session | undefined {
-  return row && { principal: toPrincipal(row), nonce: row.nonce };
+  return row && { principal: toPrincipal(row), nonce: row.nonce, deadlineMs: row.deadline.getTime() };
 }
 
 export class PostgresAuthRepository implements AuthRepository {
@@ -359,21 +360,22 @@ export class PostgresAuthRepository implements AuthRepository {
 
   async findSession(digest: Buffer): Promise<Session | undefined> {
     const result = await this.pool.query<SessionRow>(
-      'SELECT ' + principalColumns + ', s.csrf_nonce AS nonce FROM dawam_demo.auth_sessions s' +
+      'SELECT ' + principalColumns + sessionColumns + ' FROM dawam_demo.auth_sessions s' +
       ' JOIN dawam_demo.auth_accounts a ON a.username = s.username' + principalJoins +
       ' WHERE s.token_digest = $1 AND a.enabled AND ' + sessionActive, [digest],
     );
     return toSession(result.rows[0]);
   }
 
-  async touchSession(digest: Buffer): Promise<Session | undefined> {
+  async touchSession(digest: Buffer, expected: Principal): Promise<Session | undefined> {
     const result = await this.pool.query<SessionRow>(
       'WITH touched AS (' +
       'UPDATE dawam_demo.auth_sessions s SET last_seen_at = GREATEST(s.last_seen_at, statement_timestamp()) ' +
       'FROM dawam_demo.auth_accounts a WHERE a.username = s.username AND a.enabled AND s.token_digest = $1 AND ' +
-      sessionActive + ' RETURNING s.username, s.csrf_nonce)' +
-      ' SELECT ' + principalColumns + ', s.csrf_nonce AS nonce FROM touched s' +
-      ' JOIN dawam_demo.auth_accounts a ON a.username = s.username' + principalJoins, [digest],
+      sessionActive + ' AND (a.username, a.company_id, a.role, a.branch_id) = ($2, $3, $4, $5)' +
+      ' AND a.employee_id IS NOT DISTINCT FROM $6 RETURNING s.*)' +
+      ' SELECT ' + principalColumns + sessionColumns + ' FROM touched s' +
+      ' JOIN dawam_demo.auth_accounts a ON a.username = s.username' + principalJoins, [digest, expected.id, expected.companyId, expected.role, expected.branch.id, expected.employeeId],
     );
     return toSession(result.rows[0]);
   }

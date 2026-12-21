@@ -21,13 +21,15 @@ export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
   readonly isNetworkError: boolean;
+  readonly retryAfter?: string;
 
-  constructor(message: string, options: { status: number; code: string; isNetworkError?: boolean }) {
+  constructor(message: string, options: { status: number; code: string; isNetworkError?: boolean; retryAfter?: string }) {
     super(message);
     this.name = 'ApiClientError';
     this.status = options.status;
     this.code = options.code;
     this.isNetworkError = Boolean(options.isNetworkError);
+    this.retryAfter = options.retryAfter;
   }
 }
 
@@ -74,6 +76,13 @@ export class HttpDawamApi implements DawamApi {
 
   getCsrfToken(): string | null {
     return this.activeProof?.csrfToken ?? null;
+  }
+
+  private readonly deadlineListeners = new Set<(deadline: number) => void>();
+
+  subscribeSessionDeadline(listener: (deadline: number) => void): () => void {
+    this.deadlineListeners.add(listener);
+    return () => { this.deadlineListeners.delete(listener); };
   }
 
   getLogoutCsrfToken(): string | null {
@@ -219,6 +228,7 @@ export class HttpDawamApi implements DawamApi {
       }
     }
 
+    const sentAt = performance.now();
     let response: Response;
     try {
       response = await this.fetchImpl(this.url(path), {
@@ -256,6 +266,7 @@ export class HttpDawamApi implements DawamApi {
           throw new ApiClientError(`استجابة غير صالحة من الخادم (${response.status})`, {
             status: response.status,
             code: 'INVALID_RESPONSE',
+            retryAfter: response.headers.get('Retry-After') ?? undefined,
           });
         }
         throw new ApiClientError('تعذر قراءة استجابة JSON من الخادم', {
@@ -272,6 +283,7 @@ export class HttpDawamApi implements DawamApi {
       const error = new ApiClientError(message, {
         status: response.status,
         code,
+        retryAfter: response.headers.get('Retry-After') ?? undefined,
       });
       if (
         (isAuthFailureError(error) || isSessionScopeChangedError(error)) &&
@@ -289,6 +301,15 @@ export class HttpDawamApi implements DawamApi {
       throw error;
     }
 
+    const remaining = response.headers.get('X-Dawam-Session-Remaining-Ms');
+    if (remaining !== null && /^\d+$/.test(remaining)) {
+      const deadlineMonotonicMs = sentAt + Number(remaining);
+      if (boundProof && this.activeProof?.csrfToken === boundProof.csrfToken && requestGen === this.sessionGeneration) {
+        for (const listener of this.deadlineListeners) listener(deadlineMonotonicMs);
+      } else if ((path === '/api/v1/auth/me' || path === '/api/v1/auth/login') && parsed && typeof parsed === 'object') {
+        return { ...parsed, deadlineMonotonicMs } as T;
+      }
+    }
     return parsed as T;
   }
 

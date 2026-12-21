@@ -41,7 +41,7 @@ export class LoginLimits {
     }
 
     const account = client.accounts.get(username) ?? { failures: 0, pending: 0 };
-    if (client.pending >= 2 || client.attempts >= 30 || account.failures + account.pending >= 5) return undefined;
+    if (client.pending >= 8 || account.pending >= 2 || client.attempts >= 30 || account.failures + account.pending >= 5) return undefined;
     client.accounts.set(username, account);
     this.clients.delete(ip);
     this.clients.set(ip, client);

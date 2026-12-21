@@ -566,3 +566,43 @@ describe('IndexedDbOutbox (V4 Principal-Scoped)', () => {
     expect((await outbox.get(otherOriginSynced.clientEventId, otherOriginScope))?.status).toBe('synced');
   });
 });
+
+describe('outbox replay after interruptions', () => {
+  const punch = { employeeId: 'employee-1', kind: 'IN', occurredAt: '2026-12-18T07:00:00.000Z', source: 'PHONE', verification: 'DEMO_QR' } as const;
+  it('stops at 429 and keeps a scoped cooldown and unchanged retry budget across tabs', async () => {
+    const name = uniqueDbName('rate-limit');
+    const outbox = new IndexedDbOutbox(name);
+    const api = new FixtureDawamApi('employee-1');
+    const post = vi.spyOn(api, 'postAttendanceEvent').mockRejectedValueOnce(new ApiClientError('Slow down', {
+      status: 429, code: 'RATE_LIMIT', retryAfter: '5',
+    }));
+    const first = await outbox.enqueue(SCOPE_EMP1, punch);
+    const second = await outbox.enqueue(SCOPE_EMP1, { ...punch, kind: 'OUT' });
+    const now = Date.now();
+    expect((await outbox.flushPending(api, SCOPE_EMP1, { nowMs: now })).retryAtMs).toBe(now + 5000);
+    expect(post).toHaveBeenCalledTimes(1);
+    const peer = new IndexedDbOutbox(name);
+    expect((await peer.sendItem(second.clientEventId, api, SCOPE_EMP1, { nowMs: now + 4000 })).retryAtMs).toBe(now + 5000);
+    expect((await peer.list(SCOPE_EMP1)).map((item) => item.attempts)).toEqual([0, 0]);
+    expect((await peer.flushPending(api, SCOPE_EMP1, { nowMs: now + 5000 })).synced).toBe(2);
+    expect(post.mock.calls.slice(1).map(([event]) => event.clientEventId).sort()).toEqual([first.clientEventId, second.clientEventId].sort());
+  });
+
+  it('retains a pending replay ID when a successful response arrives after invalidation', async () => {
+    const outbox = new IndexedDbOutbox(uniqueDbName('late-success'));
+    const record = await outbox.enqueue(SCOPE_EMP1, punch);
+    const api = new FixtureDawamApi('employee-1');
+    const send = api.postAttendanceEvent.bind(api);
+    let active = true;
+    vi.spyOn(api, 'postAttendanceEvent').mockImplementationOnce(async (event) => {
+      const accepted = await send(event);
+      active = false;
+      await outbox.clearSynced(SCOPE_EMP1);
+      return accepted;
+    });
+    expect((await outbox.sendItem(record.clientEventId, api, SCOPE_EMP1, { shouldContinue: () => active })).cancelled).toBe(true);
+    expect(await outbox.get(record.clientEventId, SCOPE_EMP1)).toMatchObject({ status: 'pending', attempts: 0 });
+    expect(await outbox.list(SCOPE_EMP2)).toEqual([]);
+    expect((await outbox.flushPending(api, SCOPE_EMP1)).synced).toBe(1);
+  });
+});

@@ -60,13 +60,16 @@ export class MemoryAuthRepository implements AuthRepository {
     const session = this.sessions.get(digest.toString('hex'));
     if (!session || this.now() >= session.expiry || this.now() - session.lastSeen >= 30 * 60_000 ||
         this.disabled.has(session.username)) return undefined;
-    return { principal: this.accounts.get(session.username)!, nonce: session.nonce };
+    return { principal: this.accounts.get(session.username)!, nonce: session.nonce, deadlineMs: Math.min(session.expiry, session.lastSeen + 30 * 60_000) };
   }
 
-  async touchSession(digest: Buffer): Promise<Session | undefined> {
+  async touchSession(digest: Buffer, expected: Principal): Promise<Session | undefined> {
     const session = await this.findSession(digest);
     const row = this.sessions.get(digest.toString('hex'));
     if (!session || !row) return undefined;
+    const { principal } = session;
+    if (principal.id !== expected.id || principal.role !== expected.role || principal.companyId !== expected.companyId ||
+        principal.branch.id !== expected.branch.id || principal.employeeId !== expected.employeeId) return undefined;
     row.lastSeen = this.now();
     return session;
   }

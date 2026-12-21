@@ -347,6 +347,7 @@ describe('Dawam V2-002 App', () => {
           JSON.stringify({
             actor: { id: 'employee-1', role: 'employee', companyId: 'company-1', employeeId: 'employee-1' },
             csrfToken: currentCsrf,
+            sessionRef: 'synthetic-session-reference',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -428,7 +429,7 @@ describe('Dawam V2-002 App', () => {
     expect(
       await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
     ).toBeInTheDocument();
-    expect(localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY)).toBe('1');
+    expect(localStorage.getItem(PENDING_LOGOUT_STORAGE_KEY)).toBe('synthetic-session-reference');
     // Only the non-sensitive pending logout marker is stored; no tokens or credentials
     expect(localStorage.length).toBe(1);
 
@@ -1140,6 +1141,28 @@ describe('Dawam V2-002 App', () => {
     await user.click(screen.getByRole('button', { name: /التحقق من الجلسة وإعادة التفعيل/ }));
     expect(await screen.findByText('seed-1-in')).toBeInTheDocument();
     expect(await screen.findByTestId('payroll-preview-scope')).toBeInTheDocument();
+  });
+
+  it('unlocks a peer on marker removal and never revokes a replacement session', async () => {
+    const api = new FixtureDawamApi('employee-1');
+    const logout = vi.spyOn(api, 'logout');
+    localStorage.setItem(PENDING_LOGOUT_STORAGE_KEY, 'older-session-reference');
+    const { unmount } = render(<App injectedApi={api} injectedOutbox={freshOutbox('different-session')} />);
+    await userEvent.click(await screen.findByRole('button', { name: /إكمال تسجيل الخروج/ }));
+    await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ });
+    expect(logout).not.toHaveBeenCalled();
+    expect((await api.me()).actor.id).toBe('employee-1');
+    unmount();
+
+    localStorage.setItem(PENDING_LOGOUT_STORAGE_KEY, 'peer-session');
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('peer-marker-removed')} />);
+    await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً/ });
+    act(() => {
+      localStorage.removeItem(PENDING_LOGOUT_STORAGE_KEY);
+      window.dispatchEvent(new StorageEvent('storage', { key: PENDING_LOGOUT_STORAGE_KEY, oldValue: 'peer-session' }));
+    });
+    await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ });
+    expect(logout).not.toHaveBeenCalled();
   });
 
   it('QA #4: expires an unattended focused tab after idle (30m default) and absolute (8h default) timeouts', async () => {

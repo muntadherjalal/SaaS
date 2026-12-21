@@ -314,6 +314,7 @@ export class FixtureDawamApi implements DawamApi {
     return {
       actor: { ...this.currentActor },
       csrfToken: this.currentCsrf,
+      sessionRef: `fixture-session-${this.seq}`,
     };
   }
 
@@ -322,6 +323,7 @@ export class FixtureDawamApi implements DawamApi {
     return {
       actor: { ...actor },
       csrfToken: this.currentCsrf!,
+      sessionRef: `fixture-session-${this.seq}`,
     };
   }
 

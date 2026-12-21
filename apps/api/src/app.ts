@@ -131,7 +131,7 @@ export function createApp(
 
   async function refreshProvedSession(request: FastifyRequest): Promise<void> {
     const previous = sessionOf(request);
-    const session = await auth.refreshSession(cookieToken(request.headers.cookie));
+    const session = await auth.refreshSession(cookieToken(request.headers.cookie), previous);
     requireHrContext(distinctHeader(request, 'x-dawam-hr-context'), session.principal);
     if (previous.principal.branch.id !== session.principal.branch.id || previous.csrfToken !== session.csrfToken) {
       throw new ApiError(409, 'SESSION_SCOPE_CHANGED', 'The signed-in account context has changed.');
@@ -164,6 +164,13 @@ export function createApp(
     if (request.headers.origin !== undefined) requireOrigin(request);
   });
 
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (reply.statusCode < 400 && request.authSession) {
+      reply.header('X-Dawam-Session-Remaining-Ms', Math.max(0, request.authSession.deadlineMs - Date.now()));
+    }
+    return payload;
+  });
+
   app.get('/health', async () => ({ status: 'ok' }));
 
   app.register(async (api) => {
@@ -176,15 +183,16 @@ export function createApp(
     }, async (request, reply) => {
       const { username, password } = request.body;
       const session = await auth.login(username, password, request.ip, cookieToken(request.headers.cookie));
+      request.authSession = session;
       reply.header('Set-Cookie', cookieName + '=' + session.cookie + '; Max-Age=28800; ' + cookieAttributes);
-      return { actor: publicActor(session.principal), csrfToken: session.csrfToken };
+      return { actor: publicActor(session.principal), csrfToken: session.csrfToken, deadlineMs: session.deadlineMs, sessionRef: session.sessionRef };
     });
 
     api.get('/auth/me', async (request) => {
       const token = cookieToken(request.headers.cookie);
-      await auth.inspectSession(token);
-      const session = await auth.refreshSession(token);
-      return { actor: publicActor(session.principal), csrfToken: session.csrfToken };
+      const session = await auth.inspectSession(token);
+      request.authSession = session;
+      return { actor: publicActor(session.principal), csrfToken: session.csrfToken, deadlineMs: session.deadlineMs, sessionRef: session.sessionRef };
     });
 
     api.post('/auth/logout', { onRequest: async (request) => requireOrigin(request) }, async (request, reply) => {

@@ -35,7 +35,7 @@ test('login issues a fresh host-only cookie, /me returns the same actor and CSRF
   assert.equal(loggedIn.headers['access-control-allow-origin'], undefined);
   const cookie = String(loggedIn.headers['set-cookie']).split(';', 1)[0]!;
   const body = loggedIn.json();
-  assert.deepEqual(Object.keys(body).sort(), ['actor', 'csrfToken']);
+  assert.deepEqual(Object.keys(body).sort(), ['actor', 'csrfToken', 'deadlineMs', 'sessionRef']);
   assert.deepEqual(body.actor, { id: 'employee-3', role: 'employee', companyId: 'company-2', employeeId: 'employee-3' });
   assert.match(body.csrfToken, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(loggedIn.body.includes(cookie.split('=')[1]!), false);
@@ -238,8 +238,8 @@ test('legacy proof binds the principal returned by authentication and retains ro
     assert.equal(response.json().error.code, 'FORBIDDEN');
   }
   const originalTouch = accounts.touchSession.bind(accounts);
-  t.mock.method(accounts, 'touchSession', async (digest: Buffer) => {
-    const session = await originalTouch(digest);
+  t.mock.method(accounts, 'touchSession', async (...args: Parameters<typeof originalTouch>) => {
+    const session = await originalTouch(...args);
     return session && { ...session, principal: { ...session.principal, role: 'accountant' as const } };
   });
   for (const route of legacyRoutes) {
@@ -294,13 +294,16 @@ test('idle and absolute expiry reject at the boundary and invalid CSRF does not 
     method: 'POST', url: eventsUrl, headers: { host, origin, cookie: idle.cookie }, payload: punch(),
   });
   assert.equal(bad.statusCode, 403);
+  const inspected = await app.inject({ url: meUrl, headers: { host, cookie: idle.cookie } });
+  assert.equal(inspected.statusCode, 200);
+  assert.equal(inspected.json().deadlineMs, now + 1);
   now++;
   assert.equal((await app.inject({ url: meUrl, headers: { host, cookie: idle.cookie } })).statusCode, 401);
 
   const absolute = await signIn(app, 'employee-1');
   const deadline = now + 8 * 60 * 60_000;
   for (; now < deadline - 60_000; now += 29 * 60_000) {
-    assert.equal((await app.inject({ url: meUrl, headers: { host, cookie: absolute.cookie } })).statusCode, 200);
+    assert.equal((await app.inject({ url: '/api/v1/demo/bootstrap', headers: hrHeaders(absolute) })).statusCode, 200);
   }
   now = deadline - 1;
   assert.equal((await app.inject({ url: meUrl, headers: { host, cookie: absolute.cookie } })).statusCode, 200);
@@ -456,13 +459,9 @@ test('KDF admission isolates concurrent clients and releases capacity even on ex
   const first = attemptLogin(app, 'employee-1');
   const second = attemptLogin(app, 'employee-2');
   await bothEntered;
-  assert.equal((await attemptLogin(app, 'employee-3')).statusCode, 429);
-  assert.equal(calls, 2);
-  const other = app.inject({
-    method: 'POST', url: loginUrl, headers: { host, origin }, remoteAddress: '192.0.2.8',
-    payload: { username: 'employee-3', password: testPassword },
-  });
+  const other = attemptLogin(app, 'employee-3');
   await otherEntered;
+  assert.equal(calls, 3);
   release();
   for (const result of await Promise.all([first, second, other])) {
     assert.equal(result.statusCode, 500);

@@ -96,6 +96,9 @@ export interface LoginRequest {
 }
 
 export interface AuthSessionResponse {
+  deadlineMs?: number;
+  deadlineMonotonicMs?: number;
+  sessionRef?: string;
   actor: BootstrapActor;
   csrfToken: string;
 }
@@ -135,6 +138,7 @@ export interface DawamApi {
   getSessionGeneration?(): number;
   getVerifiedActor?(): BootstrapActor | null;
   getActiveProof?(): SessionProofSnapshot | null;
+  subscribeSessionDeadline?(listener: (deadline: number) => void): () => void;
   adoptSession?(session: AuthSessionResponse, expectedGeneration?: number): boolean;
   requestHr?<T>(
     path: string,

@@ -29,6 +29,7 @@ export interface OutboxRecord {
   claimExpiresAt?: string;
   lastError?: string;
   lastErrorCode?: string;
+  retryAtMs?: number;
   serverEventId?: string;
   serverStatus?: AttendanceStatus;
   receivedAt?: string;
@@ -37,6 +38,7 @@ export interface OutboxRecord {
 export const DEFAULT_V4_OUTBOX_DB_NAME = 'dawam_outbox_v4';
 export const MAX_TRANSIENT_ATTEMPTS = 5;
 export const DEFAULT_SYNCING_STALE_MS = 60_000;
+const DEFAULT_RATE_LIMIT_DELAY_MS = 60_000;
 const STORE_NAME = 'outbox_events';
 const DB_VERSION = 1;
 
@@ -100,6 +102,7 @@ function runTx<T>(
 }
 
 export interface FlushSummary {
+  retryAtMs?: number;
   attempted: number;
   synced: number;
   review: number;
@@ -112,6 +115,7 @@ export interface FlushSummary {
 }
 
 export interface SendItemResult {
+  retryAtMs?: number;
   record?: OutboxRecord;
   authFailure: boolean;
   scopeChanged?: boolean;
@@ -119,6 +123,7 @@ export interface SendItemResult {
 }
 
 interface ClaimResult {
+  retryAtMs?: number;
   claimed: boolean;
   previous?: OutboxRecord;
   record?: OutboxRecord;
@@ -163,11 +168,17 @@ export class IndexedDbOutbox {
       return await new Promise<ClaimResult>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         const store = tx.objectStore(STORE_NAME);
-        const getReq = store.get(clientEventId);
+        const scopedItems = store.index('principal').getAll([scope.companyId, scope.actorId, scope.apiOrigin]);
         let outcome: ClaimResult = { claimed: false };
 
-        getReq.onsuccess = () => {
-          const current = getReq.result as OutboxRecord | undefined;
+        scopedItems.onsuccess = () => {
+          const records = scopedItems.result as OutboxRecord[];
+          const retryAtMs = records.reduce((latest, item) => Math.max(latest, item.retryAtMs ?? 0), 0);
+          if (retryAtMs > nowMs) {
+            outcome = { claimed: false, retryAtMs };
+            return;
+          }
+          const current = records.find((item) => item.clientEventId === clientEventId);
           if (!current || !matchesScope(current, scope)) {
             outcome = { claimed: false };
             return;
@@ -194,6 +205,7 @@ export class IndexedDbOutbox {
             claimExpiresAt: new Date(nowMs + claimTtlMs).toISOString(),
             lastError: undefined,
             lastErrorCode: undefined,
+            retryAtMs: undefined,
           };
           store.put(claimedRecord);
           outcome = { claimed: true, previous: current, record: claimedRecord };
@@ -261,7 +273,7 @@ export class IndexedDbOutbox {
       return await new Promise<number>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         const store = tx.objectStore(STORE_NAME);
-        const getAllReq = store.getAll();
+        const getAllReq = store.index('principal').getAll([scope.companyId, scope.actorId, scope.apiOrigin]);
         let recovered = 0;
 
         getAllReq.onsuccess = () => {
@@ -297,7 +309,9 @@ export class IndexedDbOutbox {
   async list(scope: OutboxScope): Promise<OutboxRecord[]> {
     const db = await openOutboxDb(this.dbName);
     try {
-      const items = await runTx<OutboxRecord[]>(db, 'readonly', (store) => store.getAll());
+      const items = await runTx<OutboxRecord[]>(db, 'readonly', (store) =>
+        store.index('principal').getAll([scope.companyId, scope.actorId, scope.apiOrigin]),
+      );
       return items
         .filter((item) => matchesScope(item, scope))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -433,7 +447,7 @@ export class IndexedDbOutbox {
         nowMs,
       );
       if (!claimResult.claimed || !claimResult.record || !claimResult.previous) {
-        return { record: claimResult.record, authFailure: false };
+        return { record: claimResult.record, retryAtMs: claimResult.retryAtMs, authFailure: false };
       }
 
       const previous = claimResult.previous;
@@ -454,6 +468,22 @@ export class IndexedDbOutbox {
       try {
         response = await api.postAttendanceEvent(syncingRecord.payload, options?.requestOptions);
       } catch (err) {
+        if (err instanceof ApiClientError && err.status === 429) {
+          const receivedAt = options?.nowMs ?? Date.now();
+          const header = err.retryAfter?.trim();
+          const parsed = header && /^\d+$/.test(header) ? receivedAt + Number(header) * 1000 : Date.parse(header ?? '');
+          const retryAtMs = Number.isFinite(parsed) ? Math.max(receivedAt, parsed) : receivedAt + DEFAULT_RATE_LIMIT_DELAY_MS;
+          const finalized = await this.finalizeClaimedSend(clientEventId, scope, claimId, (latest) => ({
+            ...latest,
+            status: 'pending',
+            attempts: previous.attempts,
+            updatedAt: new Date(receivedAt).toISOString(),
+            lastError: err.message,
+            lastErrorCode: err.code,
+            retryAtMs,
+          }));
+          return { record: finalized.record, retryAtMs, authFailure: false };
+        }
         if (isAuthFailureError(err) || isSessionScopeChangedError(err)) {
           const authErr = err as ApiClientError;
           const isScope = isSessionScopeChangedError(authErr);
@@ -509,22 +539,29 @@ export class IndexedDbOutbox {
         return { record: finalized.record, authFailure: false };
       }
 
+      let cancelled = false;
       const finalized = await this.finalizeClaimedSend(
         clientEventId,
         scope,
         claimId,
-        (latest) => ({
-          ...latest,
-          status: 'synced',
-          updatedAt: new Date().toISOString(),
-          serverEventId: response.id,
-          serverStatus: response.status,
-          receivedAt: response.receivedAt,
-          lastError: undefined,
-          lastErrorCode: undefined,
-        }),
+        (latest) => {
+          if (shouldContinue && !shouldContinue()) {
+            cancelled = true;
+            return { ...latest, status: 'pending', attempts: previous.attempts };
+          }
+          return {
+            ...latest,
+            status: 'synced',
+            updatedAt: new Date().toISOString(),
+            serverEventId: response.id,
+            serverStatus: response.status,
+            receivedAt: response.receivedAt,
+            lastError: undefined,
+            lastErrorCode: undefined,
+          };
+        },
       );
-      return { record: finalized.record, authFailure: false };
+      return { record: finalized.record, authFailure: false, cancelled };
     } finally {
       this.inFlight.delete(clientEventId);
     }
@@ -596,7 +633,7 @@ export class IndexedDbOutbox {
         break;
       }
       summary.attempted += 1;
-      const { record: result, authFailure, scopeChanged, cancelled } = await this.sendItem(
+      const { record: result, authFailure, scopeChanged, cancelled, retryAtMs } = await this.sendItem(
         item.clientEventId,
         api,
         scope,
@@ -607,6 +644,10 @@ export class IndexedDbOutbox {
           requestOptions: options?.requestOptions,
         },
       );
+      if (retryAtMs !== undefined) {
+        summary.retryAtMs = retryAtMs;
+        break;
+      }
       if (cancelled) {
         summary.attempted -= 1;
         summary.cancelled = true;
