@@ -1,0 +1,89 @@
+/* UI-STITCH-001 — C1/C2 Silver & Graphite, from the frozen Stitch reference.
+   Presentation only. Existing semantic/company-accent tokens remain authoritative. */
+[data-theme='light'], :root { --stitch-rail: 252px; --stitch-gap: 20px; --stitch-action:#41454b; --stitch-on-action:#fff; --stitch-action-hover:#32353a; }
+[data-theme='dark'] { --stitch-action:#d8dbdf; --stitch-on-action:#121316; --stitch-action-hover:#edeef0; }
+#root { min-block-size: 100dvh; }
+.demo-ribbon { border: 0; background: var(--canvas); padding: 8px 24px; font-size: .76rem; }
+
+/* C1: asymmetric, neutral material panels, with an independent real login form. */
+.dawam-focused-shell[data-shell='auth'] { max-inline-size: 1440px; min-block-size: calc(100dvh - 44px); padding: clamp(16px, 3vw, 36px); }
+.dawam-focused-shell[data-shell='auth']:has(.dawam-stitch-login) .topbar { padding: 0; background: transparent; border: 0; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+.dawam-focused-shell[data-shell='auth']:has(.dawam-stitch-login) .topbar .dawam-brand-mark { display: none; }
+.dawam-focused-shell[data-shell='auth']:has(.dawam-stitch-login) .topbar .dawam-utility-controls { grid-column: 1 / -1; justify-content: flex-start; }
+.dawam-focused-shell[data-shell='auth']:has(.dawam-stitch-login) #dawam-locale-select { margin-inline-start:auto; }
+.dawam-stitch-login { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 20px; inline-size: min(100%, 1240px); margin-block: auto; margin-inline: auto; align-items: stretch; }
+.dawam-login-identity { display: flex; flex-direction: column; justify-content: center; gap: 20px; padding: clamp(24px, 4vw, 56px); border: 1px solid var(--divider); border-radius: 24px; background: linear-gradient(135deg,var(--surface),var(--surface-alt)); box-shadow: var(--shadow-sm); min-inline-size: 0; }
+.dawam-login-brand { display: flex; align-items: center; gap: 12px; margin-block-end: 10px; }
+.dawam-login-mark { display: grid; place-items:center; inline-size:46px; block-size:46px; border-radius: 16px; font-size: 1.6rem; font-weight: 800; background: var(--surface-alt); border:1px solid var(--divider); }
+.dawam-login-brand strong,.dawam-login-brand span:not(.dawam-login-mark) { display:block; }
+.dawam-login-brand strong { font-size: 1.35rem; }
+.dawam-login-brand span:not(.dawam-login-mark) { color:var(--muted); font-size:.72rem; font-weight:600; letter-spacing:.08em; }
+.dawam-login-identity h2 { margin:0; font-size:clamp(1.9rem,3.1vw,3rem); line-height:1.28; letter-spacing:-.025em; max-inline-size: 24ch; overflow-wrap:anywhere; }
+.dawam-login-identity p { color:var(--muted); margin:0; max-inline-size:56ch; line-height:1.8; }
+.dawam-login-environment { padding:15px 18px; border-radius:14px; border:1px solid var(--divider); background:var(--surface-alt); display:grid; gap:4px; font-size:.84rem; }
+.dawam-login-environment span { color:var(--muted); }
+.dawam-stitch-login .dawam-login-card { inline-size:100%; margin:0; align-self:stretch; justify-content:center; padding:clamp(24px,3vw,42px); gap:16px; border-radius:24px; box-shadow:var(--shadow-sm); }
+.dawam-stitch-login .dawam-login-form { gap:16px; }
+.dawam-stitch-login .dawam-login-form input { min-block-size:48px; background:var(--control-bg); color:var(--control-text); border-color:var(--control-border); }
+.dawam-stitch-login .dawam-login-form input::placeholder { color:var(--control-placeholder); }
+.dawam-stitch-login .dawam-login-form .btn-primary { min-block-size:48px; border-radius:12px; }
+.dawam-focused-shell[data-shell='auth'] .footer-note { margin-block-start: auto; }
+
+/* C2: floating, full-height navigation rail and compact utility capsule. */
+.dawam-workspace { max-inline-size: 1540px; padding: 16px 24px 24px; gap: var(--stitch-gap); grid-template-columns: var(--stitch-rail) minmax(0,1fr); }
+.dawam-workspace .dawam-sidebar { min-block-size: calc(100dvh - 72px); padding: 18px; border-radius: 24px; gap:24px; box-shadow:var(--shadow-sm); }
+.dawam-workspace .dawam-brand-mark { border:0; padding-block-end: 2px; }
+.dawam-workspace .dawam-brand-text strong { font-size:1.2rem; }
+.dawam-workspace .dawam-brand-text p { font-size:.68rem; letter-spacing:.06em; }
+.dawam-workspace .dawam-brand-avatar { border-radius:50%; background:var(--stitch-action); color:var(--stitch-on-action); }
+.dawam-workspace .dawam-nav-btn { border:1px solid transparent; border-radius:999px; padding-inline:14px; min-block-size:40px; gap:10px; }
+.dawam-workspace .dawam-nav-btn[aria-current='page'] { background:var(--stitch-action); color:var(--stitch-on-action); border:1px solid var(--stitch-action); box-shadow:0 2px 5px #25282d26; }
+.dawam-workspace .dawam-nav-btn[aria-current='page'] .dawam-nav-glyph { color:var(--stitch-on-action); }
+.dawam-sidebar-session { margin-block-start:auto; border-block-start:1px solid var(--divider); padding-block-start:14px; display:grid; gap:6px; min-inline-size:0; }
+.dawam-sidebar-session p { margin:0; color:var(--muted); font-size:.8rem; overflow-wrap:anywhere; }
+.dawam-sidebar-session .btn { inline-size: 100%; border-radius:999px; margin-block-start:7px; }
+.dawam-workspace .dawam-utility-bar { border-radius:999px; padding:8px 14px; gap:10px; box-shadow:var(--shadow-sm); }
+.dawam-workspace-identity { display:flex; flex-wrap:wrap; gap:8px; align-items:center; min-inline-size:0; }
+.dawam-workspace-identity h1 { margin:0; font-size:1rem; overflow-wrap:anywhere; }
+.dawam-workspace .dawam-select-compact { border-radius:999px; min-block-size:36px; }
+.dawam-workspace .dawam-main-col { gap:20px; }
+.dawam-workspace .card { box-shadow:var(--shadow-sm); border-radius:18px; }
+.dawam-workspace .dawam-overview-hero > .card { background:transparent; box-shadow:none; border:0; padding:0; gap:12px; }
+.dawam-workspace .dawam-overview-hero .card-header h2 { font-size:clamp(1.6rem,2.4vw,2.2rem); }
+.dawam-overview-company { line-height:1.55; }
+.dawam-overview-hero .metrics-grid { gap:14px; }
+.dawam-overview-hero .metric-box { background:var(--surface); border:1px solid var(--divider); border-radius:16px; padding:16px; box-shadow:var(--shadow-sm); }
+.dawam-overview-hero .metric-box .value,
+.dawam-overview-hero .metric-box:first-child .value { font-size:2rem; line-height:1.35; }
+.dawam-overview-actions .btn { border-radius:999px; background:var(--surface); color:var(--text); border:1px solid var(--divider); min-block-size:38px; }
+.dawam-overview-actions .btn:hover:not(:disabled) { background:var(--surface-alt); }
+.dawam-overview-attendance { min-inline-size:0; }
+.dawam-overview-attendance .main-grid { gap:16px; }
+.dawam-overview-attendance .btn-primary { background:var(--stitch-action); color:var(--stitch-on-action); border-color:var(--stitch-action); }
+.dawam-overview-attendance .btn-primary:hover:not(:disabled) { background:var(--stitch-action-hover); }
+.dawam-overview-attendance [aria-labelledby='outbox-title'] { grid-column:1 / -1; }
+@media (min-width: 1280px) {
+  .dawam-workspace .dawam-overview-attendance .main-grid { grid-template-columns:minmax(0,1.4fr) minmax(0,1fr); }
+  .dawam-overview-attendance [aria-labelledby='attendance-log-title'],
+  .dawam-overview-attendance [aria-labelledby='payroll-title'] { grid-column:auto; }
+  .dawam-overview-attendance [aria-labelledby='payroll-title'] .metrics-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 1100px) { :root { --stitch-rail: 225px; } .dawam-workspace { padding-inline:16px; } }
+@media (max-width: 850px) { .dawam-stitch-login { grid-template-columns: minmax(0,1fr); max-inline-size:600px; gap:14px; } .dawam-login-identity { gap:12px; } .dawam-login-identity h2 { font-size:clamp(1.6rem,5vw,2.2rem); } .dawam-login-brand { margin:0; } }
+@media (max-width: 760px) {
+  .demo-ribbon { padding-inline:12px; }
+  .dawam-workspace { grid-template-columns:minmax(0,1fr); padding:12px; gap:12px; }
+  .dawam-workspace .dawam-sidebar { min-block-size:auto; max-block-size:none; position:static; padding:12px; gap:12px; }
+  .dawam-workspace .dawam-nav-btn { min-block-size:52px; padding-inline:6px; border-radius:12px; }
+  .dawam-sidebar-session { grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:2px 10px; }
+  .dawam-sidebar-session p { grid-column:1; }
+  .dawam-sidebar-session .btn { grid-column:2; grid-row:1 / 3; margin:0; }
+  .dawam-workspace .dawam-utility-bar { border-radius:18px; }
+  .dawam-workspace .dawam-main-col { gap:14px; }
+  .dawam-overview-hero .metrics-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+  .dawam-overview-hero .metric-box:first-child { grid-column:auto; }
+  .dawam-overview-hero .metric-box { padding:12px; }
+  .dawam-overview-hero .metric-box .value,.dawam-overview-hero .metric-box:first-child .value { font-size:1.6rem; }
+  .dawam-focused-shell[data-shell='auth'] { padding:12px; }
+  .dawam-login-identity,.dawam-stitch-login .dawam-login-card { border-radius:18px; padding:20px; }
+}

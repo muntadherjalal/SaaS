@@ -135,7 +135,9 @@ export function AppShell({
 
   const utilityBar = (
     <header className="dawam-utility-bar glass-surface">
-      <div className="status-bar">
+      <div className="dawam-workspace-identity">
+        <h1>{brandTitle}</h1>
+        <div className="status-bar">
         <StatusPill variant={isOnline ? 'ok' : 'warn'}>
           {isOnline ? messages.onlineStatus : messages.offlineStatus}
         </StatusPill>
@@ -144,6 +146,7 @@ export function AppShell({
             {`${messages.verifiedSessionPrefix} · ${roleLabel(sessionActor.role, messages)}`}
           </StatusPill>
         )}
+        </div>
       </div>
       <div className="dawam-utility-controls">
         <PreferenceControls
@@ -153,16 +156,6 @@ export function AppShell({
           onChangeLocale={onChangeLocale}
           onChangeThemeMode={onChangeThemeMode}
         />
-        {sessionActor && (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={authBusy}
-            onClick={onLogout}
-          >
-            {authBusy ? messages.logoutBusy : messages.logoutAction}
-          </button>
-        )}
       </div>
     </header>
   );
@@ -188,8 +181,8 @@ export function AppShell({
                 {avatarInitial}
               </div>
               <div className="dawam-brand-text">
-                <h1>{brandTitle}</h1>
-                <p>{`${branchDisplayName ?? messages.defaultBranchFallback} · ${roleLabel(sessionActor.role, messages)}`}</p>
+                <strong>{messages.appWordmark}</strong>
+                <p>DAWAM HR</p>
               </div>
             </div>
 
@@ -223,7 +216,13 @@ export function AppShell({
                 ))}
               </ul>
             </nav>
-
+            <div className="dawam-sidebar-session">
+              <strong>{roleLabel(sessionActor.role, messages)}</strong>
+              <p>{branchDisplayName ?? messages.defaultBranchFallback}</p>
+              <button type="button" className="btn btn-secondary" disabled={authBusy} onClick={onLogout}>
+                {authBusy ? messages.logoutBusy : messages.logoutAction}
+              </button>
+            </div>
           </aside>
 
           <div className="dawam-main-col">
@@ -270,6 +269,7 @@ export function AppShell({
           </div>
 
           <div className="dawam-utility-controls">
+            {!sessionActor && <StatusPill variant={isOnline ? 'ok' : 'warn'}>{isOnline ? messages.onlineStatus : messages.offlineStatus}</StatusPill>}
             <PreferenceControls
               messages={messages}
               locale={locale}

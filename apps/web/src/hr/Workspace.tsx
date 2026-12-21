@@ -16,6 +16,7 @@ export interface WorkspaceProps {
   isOnline: boolean;
   onSelectSection: (section: WorkspaceSection) => void;
   legacyAttendancePanel: ReactNode;
+  pendingSyncCount: number;
 }
 
 function recordSummaryName(record: HrReconciledRecord): string {
@@ -31,6 +32,7 @@ export function Workspace({
   isOnline,
   onSelectSection,
   legacyAttendancePanel,
+  pendingSyncCount,
 }: WorkspaceProps) {
   const locked = !isOnline || hr.connectivityLocked;
 
@@ -162,17 +164,12 @@ export function Workspace({
         <>
           <div className="dawam-overview-hero">
             <Card title={messages.overviewTitle} fullWidth>
-              <p className="muted">{messages.overviewSubtitle}</p>
+              <p className="muted dawam-overview-company">
+                <strong>{locked ? messages.overviewNotLoaded : (hr.company?.displayName ?? messages.overviewNotLoaded)}</strong>
+                {' · '}{messages.overviewSubtitle}
+              </p>
 
               <div className="metrics-grid">
-                <div className="metric-box">
-                  <span className="label">{messages.overviewCompanyMetric}</span>
-                  <span className="value">
-                    {locked
-                      ? messages.overviewNotLoaded
-                      : (hr.company?.displayName ?? messages.overviewNotLoaded)}
-                  </span>
-                </div>
                 <div className="metric-box">
                   <span className="label">{messages.overviewPeopleMetric}</span>
                   <span className="value">
@@ -197,9 +194,13 @@ export function Workspace({
                       : hr.overviewTotals.departmentsTotal}
                   </span>
                 </div>
+                <div className="metric-box">
+                  <span className="label">{messages.overviewSyncMetric}</span>
+                  <span className="value">{pendingSyncCount}</span>
+                </div>
               </div>
 
-              <div className="btn-row">
+              <div className="btn-row dawam-overview-actions">
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -227,7 +228,7 @@ export function Workspace({
             </Card>
           </div>
 
-          {legacyAttendancePanel}
+          <div className="dawam-overview-attendance">{legacyAttendancePanel}</div>
         </>
       )}
 

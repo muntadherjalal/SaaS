@@ -117,6 +117,9 @@ export interface Messages {
   // Login form
   loginTitle: string;
   loginIntro: string;
+  loginBrandHeadline: string;
+  loginBrandDescription: string;
+  overviewSyncMetric: string;
   loginOfflinePrefix: string;
   loginOfflineBody: string;
   loginRetryCheckBtn: string;
@@ -313,6 +316,9 @@ const AR_MESSAGES: Messages = {
   defaultBranchFallback: 'الفرع التجريبي',
 
   loginTitle: 'تسجيل الدخول إلى دوام',
+  loginBrandHeadline: 'إدارة القوى العاملة والحضور بدقة ووضوح تنفيذي',
+  loginBrandDescription: 'مساحة عمل موحدة لمتابعة الموظفين والفروع والأقسام وسجل الحضور، مع معاينة تقديرية للرواتب بالدينار العراقي.',
+  overviewSyncMetric: 'طابور المزامنة',
   loginIntro:
     'بيئة تجريبية محلية ببيانات اصطناعية فقط. يجب التحقق من الجلسة عبر الخادم قبل عرض أي بيانات محمية أو تسجيل الحضور.',
   loginOfflinePrefix: 'وضع عدم الاتصال:',
@@ -519,6 +525,9 @@ const EN_MESSAGES: Messages = {
   defaultBranchFallback: 'Demo Branch',
 
   loginTitle: 'Sign in to Dawam',
+  loginBrandHeadline: 'Workforce and attendance management with clarity',
+  loginBrandDescription: 'One workspace for employees, branches, departments and attendance, with estimated payroll previews in Iraqi dinars.',
+  overviewSyncMetric: 'Sync queue',
   loginIntro:
     'Local synthetic environment only. Server session verification is required before displaying protected data or recording attendance.',
   loginOfflinePrefix: 'Offline mode:',

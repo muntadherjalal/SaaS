@@ -1785,6 +1785,18 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
       ? (sessionActor.employeeId ?? sessionActor.id)
       : payrollEmployeeId;
 
+  const isWorkspaceOverview =
+    (effectiveRole === 'admin' || effectiveRole === 'accountant') && workspaceSection === 'overview';
+  const outboxPanel = sessionActor ? (
+    <OutboxPanel
+          items={outboxItems}
+          syncing={syncingOutbox}
+          onFlushPending={() => verifyAndFlushOutbox(sessionActor)}
+          onRetryItem={handleRetryItem}
+          onClearSynced={handleClearSynced}
+        />
+  ) : null;
+
   const legacyAttendanceSection =
     authStatus === 'authenticated' && sessionActor && effectiveRole ? (
       <main className="main-grid">
@@ -1802,13 +1814,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
           />
         )}
 
-        <OutboxPanel
-          items={outboxItems}
-          syncing={syncingOutbox}
-          onFlushPending={() => verifyAndFlushOutbox(sessionActor)}
-          onRetryItem={handleRetryItem}
-          onClearSynced={handleClearSynced}
-        />
+        {!isWorkspaceOverview && outboxPanel}
 
         {effectiveRole === 'kiosk' ? (
           <section className="card card-full" aria-label="صلاحيات الكشك">
@@ -1849,6 +1855,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
             />
           </>
         )}
+        {isWorkspaceOverview && outboxPanel}
       </main>
     ) : null;
 
@@ -1954,6 +1961,7 @@ export function App({ injectedApi, injectedOutbox, apiOrigin, sessionTimeouts }:
               isOnline={isOnline}
               onSelectSection={setWorkspaceSection}
               legacyAttendancePanel={legacyAttendanceSection}
+              pendingSyncCount={outboxItems.filter((item) => item.status === 'pending' || item.status === 'failed').length}
             />
           ) : effectiveRole === 'employee' && employeeSection === 'profile' ? (
             <OwnEmployeeProfile

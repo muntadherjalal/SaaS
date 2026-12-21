@@ -4,6 +4,7 @@ import App from './App';
 import { registerConservativeSw } from './pwa/registerSw';
 import './ui/theme.css';
 import './styles.css';
+import './ui/stitch.css';
 
 void registerConservativeSw();
 
