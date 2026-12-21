@@ -14,7 +14,7 @@ const STATUS_LABEL: Record<OutboxRecord['status'], string> = {
   syncing: 'جاري الإرسال',
   synced: 'متزامن',
   conflict: 'تعارض (409)',
-  rejected: 'مرفوض (400)',
+  rejected: 'مرفوض نهائياً',
   failed: 'فشل الإرسال',
 };
 

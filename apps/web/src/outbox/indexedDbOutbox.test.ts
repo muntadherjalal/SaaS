@@ -484,4 +484,85 @@ describe('IndexedDbOutbox (V4 Principal-Scoped)', () => {
     expect(stored?.status).toBe('pending');
     expect(stored?.attempts).toBe(0);
   });
+
+  it('QA #13: classifies non-CSRF HTTP 403 as terminal rejection without transient retries', async () => {
+    const dbName = uniqueDbName('rejected-403-non-csrf');
+    const outbox = new IndexedDbOutbox(dbName);
+    const rec = await outbox.enqueue(SCOPE_EMP1, {
+      employeeId: 'employee-2',
+      kind: 'IN',
+      occurredAt: '2026-12-20T08:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+
+    const postMock = vi.fn().mockRejectedValue(
+      new ApiClientError('Forbidden for actor', { status: 403, code: 'FORBIDDEN' }),
+    );
+    const forbiddenApi: DawamApi = {
+      kind: 'api',
+      health: vi.fn(),
+      login: vi.fn(),
+      me: vi.fn(),
+      logout: vi.fn(),
+      bootstrap: vi.fn(),
+      listAttendance: vi.fn(),
+      payrollPreview: vi.fn(),
+      postAttendanceEvent: postMock,
+    };
+
+    const first = await outbox.sendItem(rec.clientEventId, forbiddenApi, SCOPE_EMP1);
+    expect(first.authFailure).toBe(false);
+    expect(first.record?.status).toBe('rejected');
+    expect(first.record?.lastErrorCode).toBe('FORBIDDEN');
+    expect(first.record?.lastError).toMatch(/تم رفض الحدث نهائياً من الخادم \(HTTP 403\)/);
+    expect(postMock).toHaveBeenCalledTimes(1);
+
+    const flushSummary = await outbox.flushPending(forbiddenApi, SCOPE_EMP1, { includeFailed: true });
+    expect(flushSummary.attempted).toBe(0);
+    expect(flushSummary.failed).toBe(0);
+    expect(postMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('QA #13: clearSyncedForOrigin removes only synced rows for the matching origin and preserves pending/other origins', async () => {
+    const dbName = uniqueDbName('clear-synced-origin');
+    const outbox = new IndexedDbOutbox(dbName);
+
+    const syncedRec = await outbox.enqueue(SCOPE_EMP1, {
+      employeeId: 'employee-1',
+      kind: 'IN',
+      occurredAt: '2026-12-20T08:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+    const pendingRec = await outbox.enqueue(SCOPE_EMP1, {
+      employeeId: 'employee-1',
+      kind: 'OUT',
+      occurredAt: '2026-12-20T16:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+    const otherOriginScope: OutboxScope = {
+      ...SCOPE_EMP1,
+      apiOrigin: 'http://127.0.0.1:5199',
+    };
+    const otherOriginSynced = await outbox.enqueue(otherOriginScope, {
+      employeeId: 'employee-1',
+      kind: 'IN',
+      occurredAt: '2026-12-20T09:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+
+    const api = new FixtureDawamApi('employee-1');
+    await outbox.sendItem(syncedRec.clientEventId, api, SCOPE_EMP1);
+    await outbox.sendItem(otherOriginSynced.clientEventId, api, otherOriginScope);
+
+    const removed = await outbox.clearSyncedForOrigin(SCOPE_EMP1.apiOrigin);
+    expect(removed).toBe(1);
+
+    expect(await outbox.get(syncedRec.clientEventId, SCOPE_EMP1)).toBeUndefined();
+    expect((await outbox.get(pendingRec.clientEventId, SCOPE_EMP1))?.status).toBe('pending');
+    expect((await outbox.get(otherOriginSynced.clientEventId, otherOriginScope))?.status).toBe('synced');
+  });
 });

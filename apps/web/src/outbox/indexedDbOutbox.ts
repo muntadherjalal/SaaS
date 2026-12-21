@@ -375,6 +375,30 @@ export class IndexedDbOutbox {
     }
   }
 
+  async clearSyncedForOrigin(apiOrigin: string): Promise<number> {
+    const db = await openOutboxDb(this.dbName);
+    try {
+      const items = await runTx<OutboxRecord[]>(db, 'readonly', (store) => store.getAll());
+      const toDelete = items
+        .filter((i) => i.apiOrigin === apiOrigin && i.status === 'synced')
+        .map((i) => i.clientEventId);
+      if (toDelete.length === 0) return 0;
+
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const id of toDelete) {
+          store.delete(id);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('تعذر مسح السجلات المتزامنة'));
+      });
+      return toDelete.length;
+    } finally {
+      db.close();
+    }
+  }
+
   async sendItem(
     clientEventId: string,
     api: DawamApi,
@@ -456,10 +480,12 @@ export class IndexedDbOutbox {
         }
 
         const isConflict = err instanceof ApiClientError && err.status === 409;
-        const isRejected = err instanceof ApiClientError && err.status === 400;
+        const isRejected =
+          err instanceof ApiClientError &&
+          (err.status === 400 || (err.status === 403 && err.code !== 'CSRF_INVALID'));
         const rawMessage = err instanceof Error ? err.message : 'فشلت المزامنة';
         const message = isRejected
-          ? `تم رفض الحدث نهائياً من الخادم (HTTP 400): ${rawMessage}`
+          ? `تم رفض الحدث نهائياً من الخادم (HTTP ${err.status}): ${rawMessage}`
           : rawMessage;
         const code = err instanceof ApiClientError ? err.code : 'UNKNOWN_ERROR';
         const nextStatus: OutboxItemStatus = isConflict
