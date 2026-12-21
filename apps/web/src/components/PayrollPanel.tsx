@@ -13,6 +13,8 @@ interface PayrollPanelProps {
   onRefresh: () => Promise<void>;
 }
 
+const YEAR_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
 export function PayrollPanel({
   role,
   employees,
@@ -25,6 +27,18 @@ export function PayrollPanel({
   onRefresh,
 }: PayrollPanelProps) {
   const canSelectEmployee = role === 'admin' || role === 'accountant';
+  const hasValidMonth = YEAR_MONTH_RE.test(month);
+  const matchingPreview =
+    preview &&
+    hasValidMonth &&
+    preview.month === month &&
+    Boolean(selectedEmployeeId) &&
+    preview.employeeId === selectedEmployeeId
+      ? preview
+      : null;
+  const matchedEmployeeName = matchingPreview
+    ? employees.find((emp) => emp.id === matchingPreview.employeeId)?.displayName
+    : undefined;
 
   return (
     <section className="card card-full" aria-labelledby="payroll-title">
@@ -33,7 +47,7 @@ export function PayrollPanel({
         <button
           type="button"
           className="btn btn-secondary"
-          disabled={loading}
+          disabled={loading || !selectedEmployeeId || !hasValidMonth}
           onClick={() => void onRefresh()}
         >
           {loading ? 'جاري التحميل...' : 'تحديث المعاينة'}
@@ -69,35 +83,45 @@ export function PayrollPanel({
         </div>
       </div>
 
-      {preview ? (
+      {matchingPreview ? (
         <>
+          <p className="muted" data-testid="payroll-preview-scope">
+            المعاينة المعروضة لـ:{' '}
+            <strong>
+              {matchedEmployeeName
+                ? `${matchedEmployeeName} (${matchingPreview.employeeId})`
+                : matchingPreview.employeeId}
+            </strong>{' '}
+            · الشهر: <span className="mono">{matchingPreview.month}</span>
+          </p>
+
           <div className="metrics-grid">
             <div className="metric-box">
               <span className="label">السياسة التجريبية</span>
-              <span className="value">{preview.policy === 'monthly' ? 'شهري' : 'بالساعة'}</span>
+              <span className="value">{matchingPreview.policy === 'monthly' ? 'شهري' : 'بالساعة'}</span>
             </div>
             <div className="metric-box">
               <span className="label">الدقائق المحتسبة (مقترنة ومقبولة)</span>
-              <span className="value">{formatMinutesAsHours(preview.workedMinutes)}</span>
+              <span className="value">{formatMinutesAsHours(matchingPreview.workedMinutes)}</span>
             </div>
             <div className="metric-box">
               <span className="label">المبلغ الأساسي</span>
-              <span className="value">{formatIqd(preview.baseAmount)}</span>
+              <span className="value">{formatIqd(matchingPreview.baseAmount)}</span>
             </div>
             <div className="metric-box">
               <span className="label">التسويات</span>
-              <span className="value">{formatIqd(preview.adjustmentsAmount)}</span>
+              <span className="value">{formatIqd(matchingPreview.adjustmentsAmount)}</span>
             </div>
             <div className="metric-box">
               <span className="label">الإجمالي التجريبي</span>
-              <span className="value">{formatIqd(preview.totalAmount)}</span>
+              <span className="value">{formatIqd(matchingPreview.totalAmount)}</span>
             </div>
           </div>
 
-          {preview.warnings.length > 0 && (
+          {matchingPreview.warnings.length > 0 && (
             <div className="alert warn" role="status">
               <ul style={{ margin: 0, paddingInlineStart: '1.2rem' }}>
-                {preview.warnings.map((w, idx) => (
+                {matchingPreview.warnings.map((w, idx) => (
                   <li key={idx}>{w}</li>
                 ))}
               </ul>
@@ -105,7 +129,9 @@ export function PayrollPanel({
           )}
         </>
       ) : (
-        <p className="muted">لم يتم تحميل معاينة الراتب بعد.</p>
+        <p className="muted">
+          {loading ? 'جاري تحميل معاينة الراتب للخيار المحدد...' : 'لم يتم تحميل معاينة الراتب للخيار المحدد بعد.'}
+        </p>
       )}
     </section>
   );

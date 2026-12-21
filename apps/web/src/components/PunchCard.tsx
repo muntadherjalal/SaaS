@@ -35,7 +35,7 @@ export function PunchCard({
   const defaultDemoCode = requiredVerification === 'DEMO_PIN' ? '0000' : 'DEMO-QR';
 
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>(
-    fixedEmployeeId ?? employees[0]?.id ?? 'employee-1',
+    fixedEmployeeId ?? employees[0]?.id ?? '',
   );
   const [verification, setVerification] = useState<AttendanceVerification>(requiredVerification);
   const [demoCode, setDemoCode] = useState<string>(defaultDemoCode);
@@ -49,13 +49,17 @@ export function PunchCard({
 
   const effectiveEmployeeId =
     mode === 'employee'
-      ? (fixedEmployeeId ?? employees[0]?.id ?? 'employee-1')
+      ? (fixedEmployeeId ?? employees[0]?.id ?? '')
       : employees.some((e) => e.id === selectedEmployeeId)
         ? selectedEmployeeId
-        : (employees[0]?.id ?? 'employee-1');
+        : (employees[0]?.id ?? '');
 
   async function handlePunch(kind: AttendanceKind) {
     setFormError(null);
+    if (!effectiveEmployeeId.trim()) {
+      setFormError('لا يوجد موظف محدد لتسجيل الحضور.');
+      return;
+    }
     if (!demoCode.trim()) {
       setFormError('يرجى إدخال رمز تجريبي غير فارغ (للعرض التجريبي فقط).');
       return;
@@ -95,11 +99,15 @@ export function PunchCard({
             onChange={(e) => setSelectedEmployeeId(e.target.value)}
             disabled={busy || employees.length === 0}
           >
-            {employees.map((emp) => (
-              <option key={emp.id} value={emp.id}>
-                {emp.displayName} ({emp.id})
-              </option>
-            ))}
+            {employees.length === 0 ? (
+              <option value="">لا يوجد موظفون متاحون في هذا الفرع</option>
+            ) : (
+              employees.map((emp) => (
+                <option key={emp.id} value={emp.id}>
+                  {emp.displayName} ({emp.id})
+                </option>
+              ))
+            )}
           </select>
         </div>
       ) : (
@@ -159,7 +167,7 @@ export function PunchCard({
         <button
           type="button"
           className="btn btn-primary"
-          disabled={busy}
+          disabled={busy || !effectiveEmployeeId}
           onClick={() => handlePunch('IN')}
         >
           تسجيل دخول (IN)
@@ -167,7 +175,7 @@ export function PunchCard({
         <button
           type="button"
           className="btn btn-accent"
-          disabled={busy}
+          disabled={busy || !effectiveEmployeeId}
           onClick={() => handlePunch('OUT')}
         >
           تسجيل خروج (OUT)

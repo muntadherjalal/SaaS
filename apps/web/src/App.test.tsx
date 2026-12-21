@@ -3,12 +3,19 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import swSource from '../public/sw.js?raw';
 import viteConfigSource from '../vite.config.ts?raw';
-import App, { PENDING_LOGOUT_STORAGE_KEY } from './App';
+import App, {
+  PENDING_LOGOUT_STORAGE_KEY,
+  SESSION_ABSOLUTE_TIMEOUT_MS,
+  SESSION_IDLE_TIMEOUT_MS,
+  V4_TAB_SIGNAL_CHANNEL,
+} from './App';
 import { ApiClientError, HttpDawamApi } from './api/client';
 import { FixtureDawamApi } from './api/fixtureClient';
 import { DawamApi } from './api/types';
+import { PayrollPanel } from './components/PayrollPanel';
 import { PunchCard } from './components/PunchCard';
 import { IndexedDbOutbox } from './outbox/indexedDbOutbox';
+import { formatIqd } from './utils/format';
 
 function freshOutbox(name: string) {
   return new IndexedDbOutbox(`app_v2_test_${name}_${Date.now()}_${Math.random().toString(16).slice(2)}`);
@@ -1017,5 +1024,311 @@ describe('Dawam V2-002 App', () => {
     } finally {
       Object.defineProperty(globalThis, 'BroadcastChannel', { value: origBC, configurable: true });
     }
+  });
+
+  // --- MVP-WEB-FIX-001 Regression Tests (QA #3, #4, #5, #13) ---
+
+  it('QA #3: locks an authenticated second tab on cross-tab offline logout via BroadcastChannel and storage events, blocking attendance/payroll and punching', async () => {
+    const outbox = freshOutbox('qa3-cross-tab-offline-logout');
+    const api = new FixtureDawamApi('employee-1');
+    const postSpy = vi.spyOn(api, 'postAttendanceEvent');
+
+    // Mock BroadcastChannel so we can simulate Tab 1 signalling Tab 2 while offline.
+    const listeners: Array<() => void> = [];
+    class FakeBroadcastChannel {
+      name: string;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(name: string) {
+        this.name = name;
+        listeners.push(() => {
+          this.onmessage?.(new MessageEvent('message', { data: { type: 'session_changed' } }));
+        });
+      }
+      postMessage() {}
+      close() {}
+    }
+    const origBC = globalThis.BroadcastChannel;
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      value: FakeBroadcastChannel,
+      configurable: true,
+    });
+
+    try {
+      const { unmount } = render(<App injectedApi={api} injectedOutbox={outbox} />);
+      expect(await screen.findByRole('heading', { name: /سجل حضوري المسجل على الخادم/ })).toBeInTheDocument();
+      expect(await screen.findByTestId('payroll-preview-scope')).toBeInTheDocument();
+
+      // Tab 1 goes offline, writes pending logout marker, and broadcasts session_changed.
+      Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+      localStorage.setItem(PENDING_LOGOUT_STORAGE_KEY, '1');
+      await act(async () => {
+        window.dispatchEvent(new Event('offline'));
+        for (const notify of listeners) notify();
+      });
+
+      // Tab 2 must immediately enter offline_logout_locked and wipe attendance, payroll, and PunchCard.
+      expect(
+        await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/سجل حضوري المسجل على الخادم/)).not.toBeInTheDocument();
+      expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /تسجيل دخول \(IN\)/ })).not.toBeInTheDocument();
+      expect(postSpy).not.toHaveBeenCalled();
+
+      unmount();
+      localStorage.clear();
+      Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+
+      // Also verify cross-tab offline logout via window storage event when BroadcastChannel is absent.
+      Object.defineProperty(globalThis, 'BroadcastChannel', { value: undefined, configurable: true });
+      const api2 = new FixtureDawamApi('admin');
+      render(<App injectedApi={api2} injectedOutbox={freshOutbox('qa3-storage-event')} />);
+      expect(await screen.findByRole('heading', { name: /سجل الحضور على الخادم/ })).toBeInTheDocument();
+      expect(await screen.findByTestId('payroll-preview-scope')).toBeInTheDocument();
+
+      localStorage.setItem(PENDING_LOGOUT_STORAGE_KEY, '1');
+      await act(async () => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: PENDING_LOGOUT_STORAGE_KEY,
+            newValue: '1',
+          }),
+        );
+      });
+
+      expect(
+        await screen.findByRole('heading', { name: /تم قفل الواجهة محلياً — تعذر تأكيد إلغاء الجلسة/ }),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/سجل الحضور على الخادم/)).not.toBeInTheDocument();
+      expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
+      expect(V4_TAB_SIGNAL_CHANNEL).toBe('dawam_v4_session_signal');
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', { value: origBC, configurable: true });
+    }
+  });
+
+  it('QA #4: clears protected attendance and payroll DOM on offline/connectivity lock and reloads after verified reconnect', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('qa4-offline-clear')} />);
+    expect(await screen.findByRole('heading', { name: /سجل الحضور على الخادم/ })).toBeInTheDocument();
+    expect(await screen.findByTestId('payroll-preview-scope')).toBeInTheDocument();
+    expect(screen.getByText('seed-1-in')).toBeInTheDocument();
+    expect(screen.getAllByText(formatIqd(950000)).length).toBeGreaterThanOrEqual(1);
+
+    // Go offline -> attendance rows and payroll amounts must disappear immediately from DOM.
+    Object.defineProperty(window.navigator, 'onLine', { value: false, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    expect(await screen.findByText(/بيانات الموارد البشرية مقفلة مؤقتاً/)).toBeInTheDocument();
+    expect(screen.queryByText('seed-1-in')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
+    expect(screen.queryByText(formatIqd(950000))).not.toBeInTheDocument();
+
+    // Reconnecting online keeps protected data locked until explicit /me verification.
+    Object.defineProperty(window.navigator, 'onLine', { value: true, configurable: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    expect(screen.queryByText('seed-1-in')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
+
+    // Explicit reconnect verification unlocks and reloads fresh attendance & payroll.
+    await user.click(screen.getByRole('button', { name: /التحقق من الجلسة وإعادة التفعيل/ }));
+    expect(await screen.findByText('seed-1-in')).toBeInTheDocument();
+    expect(await screen.findByTestId('payroll-preview-scope')).toBeInTheDocument();
+  });
+
+  it('QA #4: expires an unattended focused tab after idle (30m default) and absolute (8h default) timeouts', async () => {
+    expect(SESSION_IDLE_TIMEOUT_MS).toBe(30 * 60 * 1000);
+    expect(SESSION_ABSOLUTE_TIMEOUT_MS).toBe(8 * 60 * 60 * 1000);
+
+    // 1. Idle expiry wipes protected payroll/attendance on a focused tab without blur/visibilitychange.
+    const idleApi = new FixtureDawamApi('admin');
+    const { unmount } = render(
+      <App
+        injectedApi={idleApi}
+        injectedOutbox={freshOutbox('qa4-idle-expiry')}
+        sessionTimeouts={{ idleMs: 60, absoluteMs: 5000 }}
+      />,
+    );
+    expect(await screen.findByTestId('payroll-preview-scope')).toBeInTheDocument();
+
+    await waitFor(
+      () => {
+        expect(screen.getByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
+      },
+      { timeout: 1000 },
+    );
+    expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveAttribute('data-error-kind', 'session_expired');
+    unmount();
+
+    // 2. Absolute expiry triggers even when user activity keeps resetting the idle timer.
+    const absApi = new FixtureDawamApi('employee-1');
+    render(
+      <App
+        injectedApi={absApi}
+        injectedOutbox={freshOutbox('qa4-absolute-expiry')}
+        sessionTimeouts={{ idleMs: 120, absoluteMs: 180 }}
+      />,
+    );
+    expect(await screen.findByTestId('payroll-preview-scope')).toBeInTheDocument();
+
+    // Keep firing activity every 40ms so idle (120ms) never triggers, verifying absolute (180ms) expires it.
+    const activityTicker = window.setInterval(() => {
+      window.dispatchEvent(new Event('keydown'));
+    }, 40);
+    try {
+      await waitFor(
+        () => {
+          expect(screen.getByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
+        },
+        { timeout: 1500 },
+      );
+      expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveAttribute('data-error-kind', 'session_expired');
+    } finally {
+      window.clearInterval(activityTicker);
+    }
+  });
+
+  it('QA #5: clears stale payroll immediately on employee/month change, discards late stale responses, and hides mismatched PayrollPanel previews', async () => {
+    const api = new FixtureDawamApi('admin');
+    const user = userEvent.setup();
+
+    render(<App injectedApi={api} injectedOutbox={freshOutbox('qa5-stale-payroll')} />);
+    const scopeEl = await screen.findByTestId('payroll-preview-scope');
+    expect(scopeEl).toHaveTextContent('employee-1');
+    expect(scopeEl).toHaveTextContent('2026-12');
+    expect(screen.getAllByText(formatIqd(950000)).length).toBeGreaterThanOrEqual(1);
+
+    // Intercept next payrollPreview so we can verify previous employee's salary is cleared immediately while loading.
+    let resolveEmp2!: (v: Awaited<ReturnType<DawamApi['payrollPreview']>>) => void;
+    const payrollSpy = vi.spyOn(api, 'payrollPreview').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEmp2 = resolve;
+        }),
+    );
+
+    await user.selectOptions(screen.getByLabelText('الموظف'), 'employee-2');
+
+    // employee-1's 950,000 IQD must NOT remain displayed under employee-2!
+    expect(screen.queryByText(formatIqd(950000))).not.toBeInTheDocument();
+    expect(screen.queryByTestId('payroll-preview-scope')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(resolveEmp2).toBeDefined();
+    });
+    expect(payrollSpy).toHaveBeenCalledWith('employee-2', '2026-12', expect.anything());
+
+    // Change month to 2026-11 BEFORE employee-2 / 2026-12 resolves; resolve the stale 2026-12 response late.
+    fireEvent.change(screen.getByLabelText('الشهر'), { target: { value: '2026-11' } });
+    await act(async () => {
+      resolveEmp2({
+        employeeId: 'employee-2',
+        month: '2026-12',
+        currency: 'IQD',
+        policy: 'hourly',
+        baseAmount: 333333,
+        adjustmentsAmount: 0,
+        totalAmount: 333333,
+        workedMinutes: 120,
+        warnings: ['STALE_DEC_PREVIEW'],
+      });
+    });
+
+    // Late 2026-12 preview must be discarded; 2026-11 preview for employee-2 renders cleanly.
+    await waitFor(() => {
+      const updatedScope = screen.getByTestId('payroll-preview-scope');
+      expect(updatedScope).toHaveTextContent('employee-2');
+      expect(updatedScope).toHaveTextContent('2026-11');
+    });
+    expect(screen.queryByText('STALE_DEC_PREVIEW')).not.toBeInTheDocument();
+    expect(screen.queryByText(formatIqd(333333))).not.toBeInTheDocument();
+
+    // Direct PayrollPanel guard: never renders amounts when preview employeeId or month mismatches selection.
+    render(
+      <PayrollPanel
+        role="admin"
+        employees={[
+          { id: 'employee-1', displayName: 'موظف ١', companyId: 'company-1', branchId: 'branch-1' },
+          { id: 'employee-2', displayName: 'موظف ٢', companyId: 'company-1', branchId: 'branch-1' },
+        ]}
+        selectedEmployeeId="employee-2"
+        month="2026-11"
+        preview={{
+          employeeId: 'employee-1',
+          month: '2026-12',
+          currency: 'IQD',
+          policy: 'monthly',
+          baseAmount: 888888,
+          adjustmentsAmount: 0,
+          totalAmount: 888888,
+          workedMinutes: 0,
+          warnings: [],
+        }}
+        loading={false}
+        onChangeEmployee={vi.fn()}
+        onChangeMonth={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    expect(screen.queryByText(formatIqd(888888))).not.toBeInTheDocument();
+  });
+
+  it('QA #13: disables PunchCard submission with no fallback to employee-1 when employees is empty', async () => {
+    const onSubmitPunch = vi.fn().mockResolvedValue(undefined);
+    render(<PunchCard mode="kiosk" employees={[]} onSubmitPunch={onSubmitPunch} />);
+
+    const select = screen.getByLabelText(/الموظف التجريبي في الفرع/) as HTMLSelectElement;
+    expect(select.value).toBe('');
+    expect(select).toBeDisabled();
+    expect(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /تسجيل خروج \(OUT\)/ })).toBeDisabled();
+    expect(onSubmitPunch).not.toHaveBeenCalled();
+  });
+
+  it('QA #13: purges synced outbox rows on logout while preserving unsynced pending rows for same-actor reauth', async () => {
+    const outbox = freshOutbox('qa13-logout-purge-synced');
+    const api = new FixtureDawamApi('employee-1');
+    const user = userEvent.setup();
+    const scope = {
+      companyId: 'company-1',
+      actorId: 'employee-1',
+      apiOrigin: window.location.origin,
+    };
+
+    render(<App injectedApi={api} injectedOutbox={outbox} />);
+    await screen.findByText(/تسجيل الحضور والانصراف/);
+
+    // Submit an online punch so it becomes 'synced' in IndexedDB.
+    await user.click(screen.getByRole('button', { name: /تسجيل دخول \(IN\)/ }));
+    await waitFor(async () => {
+      const items = await outbox.list(scope);
+      expect(items).toHaveLength(1);
+      expect(items[0].status).toBe('synced');
+    });
+
+    // Also enqueue an unsynced pending record directly (simulating an unsent punch).
+    const pending = await outbox.enqueue(scope, {
+      employeeId: 'employee-1',
+      kind: 'OUT',
+      occurredAt: '2026-12-20T15:00:00.000Z',
+      source: 'PHONE',
+      verification: 'DEMO_QR',
+    });
+
+    // Logout online -> synced row must be deleted from IndexedDB, pending row preserved.
+    await user.click(screen.getByRole('button', { name: /تسجيل الخروج/ }));
+    expect(await screen.findByRole('heading', { name: /تسجيل الدخول إلى دوام/ })).toBeInTheDocument();
+
+    const remaining = await outbox.list(scope);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].clientEventId).toBe(pending.clientEventId);
+    expect(remaining[0].status).toBe('pending');
   });
 });
