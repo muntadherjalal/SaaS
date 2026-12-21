@@ -139,12 +139,16 @@ export class AuthService {
     }
   }
 
-  async authenticate(token: Buffer | undefined, mutation = false, header?: string): Promise<AuthenticatedSession> {
+  async inspectSession(token: Buffer | undefined, csrfProof?: { header: string | undefined }): Promise<AuthenticatedSession> {
     if (!token) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in to continue.');
-    const key = digest(token);
-    const current = requireSession(await this.repository.findSession(key));
-    if (mutation) checkCsrf(token, current.nonce, header);
-    const session = requireSession(await this.repository.touchSession(key));
+    const session = requireSession(await this.repository.findSession(digest(token)));
+    if (csrfProof) checkCsrf(token, session.nonce, csrfProof.header);
+    return { principal: session.principal, csrfToken: csrf(token, session.nonce).toString('base64url') };
+  }
+
+  async refreshSession(token: Buffer | undefined): Promise<AuthenticatedSession> {
+    if (!token) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in to continue.');
+    const session = requireSession(await this.repository.touchSession(digest(token)));
     return { principal: session.principal, csrfToken: csrf(token, session.nonce).toString('base64url') };
   }
 

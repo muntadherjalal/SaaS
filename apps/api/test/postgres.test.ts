@@ -53,8 +53,12 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
         { id: 'company-1', display_name: 'Synthetic Company 1', preferred_locale: 'ar', accent: 'blue', version: 1 },
         { id: 'company-2', display_name: 'Synthetic Company 2', preferred_locale: 'ar', accent: 'blue', version: 1 },
       ]);
+      await client.query('SAVEPOINT schema_probe');
+      await client.query('ALTER TABLE dawam_demo.attendance_events DROP CONSTRAINT attendance_employee_client_event');
+      await assert.rejects(assertRuntimeSchema(pool, client), /attendance schema is incomplete/);
+      await client.query('ROLLBACK TO SAVEPOINT schema_probe');
       await client.query('ALTER TABLE dawam_demo.employees DROP CONSTRAINT hr_employee_department');
-      await assert.rejects(assertRuntimeSchema(pool, client), /Core HR schema is incomplete/);
+      await assert.rejects(assertRuntimeSchema(pool, client), /Core HR or attendance schema is incomplete/);
     });
     await assertFreshDatabase(pool);
   });
@@ -211,6 +215,58 @@ test('PostgreSQL migration, concurrent capture, tenant constraints, and persiste
     headers: { host, origin, cookie: active.cookie, 'x-dawam-csrf': active.csrf },
   })).statusCode, 204);
   assert.equal((await me(restarted, active.cookie)).statusCode, 401);
+
+  await t.test('attendance migration keeps employee-local retries across reruns and bounds history and payroll reads', async () => {
+    const shared = await capture(secondApp, 'employee-2', { ...input, employeeId: 'employee-2' });
+    assert.equal(shared.statusCode, 200);
+    assert.notEqual(shared.json().id, first.json().id);
+    await migrateDemoDatabase(pool);
+    assert.deepEqual((await capture(app, 'employee-1', input)).json(), first.json());
+    assert.deepEqual((await capture(app, 'employee-2', { ...input, employeeId: 'employee-2' })).json(), shared.json());
+    const december = '/payroll/preview?employeeId=employee-1&month=2026-12';
+    const previous = (await read(app, 'admin', december)).json();
+    try {
+      await pool.query(
+        'INSERT INTO dawam_demo.attendance_events ' +
+        '(id, company_id, branch_id, employee_id, client_event_id, kind, occurred_at, occurred_at_input, source, verification, status, received_at) ' +
+        "SELECT gen_random_uuid(), 'company-1', 'branch-1', 'employee-1', 'bounded-' || n, 'IN', " +
+        "stamp::timestamptz, stamp, 'PHONE', 'DEMO_QR', 'REVIEW', now() " +
+        "FROM generate_series(1, 5002) n CROSS JOIN LATERAL (SELECT CASE WHEN n <= 5001 " +
+        "THEN '2026-12-20T00:00:00Z' ELSE '2027-01-20T00:00:00Z' END AS stamp) v",
+      );
+      const recent = (await read(app, 'employee-1', '/attendance')).json().events;
+      assert.equal(recent.length, 500);
+      assert.equal(recent.at(-1).clientEventId, 'bounded-5002');
+      const limited = await read(app, 'admin', december);
+      assert.equal(limited.statusCode, 422);
+      assert.equal(limited.json().error.code, 'PAYROLL_EVENT_LIMIT');
+      assert.equal((await read(app, 'admin', '/payroll/preview?employeeId=employee-1&month=2027-01')).statusCode, 200);
+    } finally {
+      await pool.query("DELETE FROM dawam_demo.attendance_events WHERE client_event_id LIKE 'bounded-%'");
+    }
+    assert.deepEqual((await read(app, 'admin', december)).json(), previous);
+  });
+
+  await t.test('HR mutation rechecks enabled admin authority within its transaction', async () => {
+    const repository = new PostgresHrRepository(secondPool);
+    const actor = { companyId: 'company-1', id: 'admin' };
+    const before = await repository.getCompany(actor.companyId);
+    await assert.rejects(repository.updateCompany({ ...actor, id: 'accountant' }, before), { code: 'FORBIDDEN' });
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("UPDATE dawam_demo.auth_accounts SET enabled = false WHERE username = 'admin'");
+      const rejected = assert.rejects(
+        repository.updateCompany(actor, { ...before, displayName: 'Disallowed synthetic edit' }), { code: 'FORBIDDEN' },
+      );
+      await client.query('COMMIT');
+      await rejected;
+      assert.deepEqual(await repository.getCompany(actor.companyId), before);
+    } finally {
+      client.release();
+      await pool.query("UPDATE dawam_demo.auth_accounts SET enabled = true WHERE username = 'admin'");
+    }
+  });
 
   await t.test('Core HR tenant scope, version checks, audit, and migration rerun', async () => {
     await pool.query("UPDATE dawam_demo.auth_accounts SET role = 'admin' WHERE username = 'admin-2'");

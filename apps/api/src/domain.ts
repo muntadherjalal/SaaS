@@ -74,15 +74,20 @@ export function compareEvents(a: AttendanceEvent, b: AttendanceEvent): number {
   return Date.parse(a.occurredAt) - Date.parse(b.occurredAt) || a.id.localeCompare(b.id);
 }
 
+export function payrollMonthBounds(month: string): { start: Date; end: Date } {
+  const start = new Date(month + '-01T00:00:00Z');
+  const end = new Date(start);
+  end.setUTCMonth(start.getUTCMonth() + 1);
+  return { start, end };
+}
+
 export function calculatePayroll(
   employeeId: string,
   month: string,
   payPolicy: PayPolicy,
   events: readonly AttendanceEvent[],
 ) {
-  const start = new Date(month + '-01T00:00:00Z');
-  const end = new Date(start);
-  end.setUTCMonth(start.getUTCMonth() + 1);
+  const { start, end } = payrollMonthBounds(month);
   const startMillis = start.getTime();
   const endMillis = end.getTime();
   let workedMillis = 0;

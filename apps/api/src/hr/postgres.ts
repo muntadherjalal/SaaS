@@ -86,7 +86,8 @@ export class PostgresHrRepository implements HrRepository {
         );
         const current = required(company);
         const { rowCount } = await client.query(
-          'SELECT username FROM dawam_demo.auth_accounts WHERE company_id = $1 AND username = $2 FOR KEY SHARE',
+          'SELECT username FROM dawam_demo.auth_accounts WHERE company_id = $1 AND username = $2 ' +
+          "AND enabled AND role = 'admin' FOR SHARE",
           [actor.companyId, actor.id],
         );
         if (rowCount !== 1) throw new ApiError(403, 'FORBIDDEN', 'This action is not allowed.');

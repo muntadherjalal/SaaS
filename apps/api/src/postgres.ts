@@ -6,21 +6,28 @@ import type { PasswordVerifier } from './password.ts';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
-import { recordEvent, replayEvent } from './domain.ts';
+import { ApiError, recordEvent, replayEvent } from './domain.ts';
 import type { AttendanceEvent, EventInput, PayPolicy } from './domain.ts';
 import { employees, tenants } from './fixtures.ts';
 import type { Employee } from './fixtures.ts';
 import type { AttendanceRepository } from './repository.ts';
+import { attendanceHistoryLimit, checkPayrollEventCount, payrollMonthEventLimit } from './repository.ts';
 
 type EventRow = Omit<AttendanceEvent, 'receivedAt'> & { receivedAt: Date };
 type EmployeeRow = Omit<Employee, 'payPolicy'> & { payKind: PayPolicy['kind']; payRate: number };
 
+const employeeSelect = 'SELECT id, company_id AS "companyId", branch_id AS "branchId", display_name AS "displayName", ' +
+  'pay_policy AS "payKind", pay_rate AS "payRate" FROM dawam_demo.employees WHERE company_id = $1';
 const eventColumns =
   'id, client_event_id AS "clientEventId", employee_id AS "employeeId", kind, ' +
   'occurred_at_input AS "occurredAt", source, verification, status, received_at AS "receivedAt"';
 
 function toEvent(row: EventRow): AttendanceEvent {
   return { ...row, receivedAt: row.receivedAt.toISOString() };
+}
+
+function toEmployee({ payKind, payRate, ...employee }: EmployeeRow): Employee {
+  return { ...employee, payPolicy: { kind: payKind, rate: payRate } };
 }
 
 export async function transaction<T>(
@@ -108,7 +115,8 @@ export async function assertRuntimeSchema(pool: Pool, client: PoolClient | Pool 
         ('auth_accounts', 'hr_account_actor', 'u'), ('hr_audit', 'hr_audit_actor', 'f'),
         ('hr_audit', 'hr_audit_entity_version', 'u'), ('hr_audit', 'hr_audit_entity', 'c'),
         ('hr_audit', 'hr_audit_action', 'c'), ('hr_audit', 'hr_audit_version', 'c'),
-        ('hr_audit', 'hr_audit_fields', 'c')
+        ('hr_audit', 'hr_audit_fields', 'c'),
+        ('attendance_events', 'attendance_employee_client_event', 'u')
       ) AS required(table_name, constraint_name, kind)
       WHERE NOT EXISTS (
         SELECT 1 FROM pg_constraint
@@ -128,7 +136,7 @@ export async function assertRuntimeSchema(pool: Pool, client: PoolClient | Pool 
         AND attname = 'display_name' AND attnotnull AND NOT attisdropped
     ) AS ready
   `);
-  if (!row?.ready) throw new Error('The V4 Core HR schema is incomplete. Apply the local migration.');
+  if (!row?.ready) throw new Error('The V4 Core HR or attendance schema is incomplete. Apply the local migration.');
 }
 
 export async function migrateDemoDatabase(pool: Pool): Promise<void> {
@@ -139,7 +147,7 @@ export async function migrateDemoDatabase(pool: Pool): Promise<void> {
 export async function applyDemoMigrations(pool: Pool, client: PoolClient): Promise<void> {
   await assertDemoDatabase(pool, client);
   await client.query('SELECT pg_advisory_xact_lock(118005713)');
-  for (const file of ['001_demo.sql', '002_auth.sql', '003_core_hr.sql']) {
+  for (const file of ['001_demo.sql', '002_auth.sql', '003_core_hr.sql', '004_attendance_scope.sql']) {
     await client.query(await readFile(new URL('../migrations/' + file, import.meta.url), 'utf8'));
   }
   for (const tenant of tenants) {
@@ -173,39 +181,61 @@ export class PostgresRepository implements AttendanceRepository {
 
   async listEmployees(companyId: string): Promise<Employee[]> {
     const result = await this.pool.query<EmployeeRow>(
-      'SELECT id, company_id AS "companyId", branch_id AS "branchId", display_name AS "displayName", ' +
-      'pay_policy AS "payKind", pay_rate AS "payRate" FROM dawam_demo.employees WHERE company_id = $1 ORDER BY id',
-      [companyId],
+      employeeSelect + ' ORDER BY id', [companyId],
     );
-    return result.rows.map(({ payKind, payRate, ...employee }) => ({
-      ...employee, payPolicy: { kind: payKind, rate: payRate },
-    }));
+    return result.rows.map(toEmployee);
+  }
+
+  async findEmployee(companyId: string, employeeId: string): Promise<Employee | undefined> {
+    const { rows: [row] } = await this.pool.query<EmployeeRow>(employeeSelect + ' AND id = $2', [companyId, employeeId]);
+    return row && toEmployee(row);
   }
 
   async listEvents(companyId: string, employeeId?: string): Promise<AttendanceEvent[]> {
     const scoped = employeeId !== undefined;
     const result = await this.pool.query<EventRow>(
       'SELECT ' + eventColumns + ' FROM dawam_demo.attendance_events WHERE company_id = $1' +
-      (scoped ? ' AND employee_id = $2' : '') + ' ORDER BY occurred_at, id',
-      scoped ? [companyId, employeeId] : [companyId],
+      (scoped ? ' AND employee_id = $2' : '') +
+      ' ORDER BY occurred_at DESC, id DESC LIMIT ' + (scoped ? '$3' : '$2'),
+      scoped ? [companyId, employeeId, attendanceHistoryLimit] : [companyId, attendanceHistoryLimit],
     );
-    return result.rows.map(toEvent);
+    return result.rows.reverse().map(toEvent);
+  }
+
+  async listPayrollEvents(companyId: string, employeeId: string, start: Date, end: Date): Promise<AttendanceEvent[]> {
+    // Only the neighboring accepted events can carry an interval or warning across a month boundary.
+    const fromEmployee = 'SELECT ' + eventColumns +
+      ' FROM dawam_demo.attendance_events WHERE company_id = $1 AND employee_id = $2';
+    const { rows } = await this.pool.query<EventRow>(
+      '(' + fromEmployee + ' AND occurred_at >= $3 AND occurred_at < $4 ORDER BY occurred_at, id LIMIT $5)' +
+      ' UNION ALL (' + fromEmployee + " AND status = 'ACCEPTED' AND occurred_at < $3 ORDER BY occurred_at DESC, id DESC LIMIT 1)" +
+      ' UNION ALL (' + fromEmployee + " AND status = 'ACCEPTED' AND occurred_at >= $4 ORDER BY occurred_at, id LIMIT 1)",
+      [companyId, employeeId, start, end, payrollMonthEventLimit + 1],
+    );
+    checkPayrollEventCount(rows.filter((row) => {
+      const time = Date.parse(row.occurredAt);
+      return time >= start.getTime() && time < end.getTime();
+    }).length);
+    return rows.map(toEvent);
   }
 
   async capture(employee: Employee, input: EventInput, receivedAt: Date): Promise<AttendanceEvent> {
     return transaction(this.pool, async (client) => {
-      // Each tenant has one ID namespace. Lock it before checking both retry and sequence state.
-      const locked = await client.query('SELECT id FROM dawam_demo.companies WHERE id = $1 FOR UPDATE', [employee.companyId]);
-      if (!locked.rowCount) throw new Error('Demo tenant is missing. Apply the local migration.');
+      // Serialize retries and sequence decisions for this employee, across API processes.
+      const locked = await client.query(
+        'SELECT id FROM dawam_demo.employees WHERE company_id = $1 AND id = $2 AND branch_id = $3 FOR NO KEY UPDATE',
+        [employee.companyId, employee.id, employee.branchId],
+      );
+      if (!locked.rowCount) throw new ApiError(403, 'FORBIDDEN', 'This account cannot access this resource.');
       const previous = await client.query<EventRow>(
-        'SELECT ' + eventColumns + ' FROM dawam_demo.attendance_events WHERE company_id = $1 AND client_event_id = $2',
-        [employee.companyId, input.clientEventId],
+        'SELECT ' + eventColumns + ' FROM dawam_demo.attendance_events WHERE company_id = $1 AND employee_id = $2 AND client_event_id = $3',
+        [employee.companyId, employee.id, input.clientEventId],
       );
       if (previous.rows[0]) return replayEvent(toEvent(previous.rows[0]), input);
 
       const latest = await client.query<EventRow>(
         'SELECT ' + eventColumns + ' FROM dawam_demo.attendance_events ' +
-        "WHERE company_id = $1 AND employee_id = $2 AND status = 'ACCEPTED' ORDER BY occurred_at DESC, id LIMIT 1",
+        "WHERE company_id = $1 AND employee_id = $2 AND status = 'ACCEPTED' ORDER BY occurred_at DESC, id DESC LIMIT 1",
         [employee.companyId, input.employeeId],
       );
       const event = recordEvent(input, latest.rows[0] ? toEvent(latest.rows[0]) : undefined, receivedAt);

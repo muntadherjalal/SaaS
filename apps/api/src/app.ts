@@ -3,7 +3,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { AuthService, cookieAttributes, cookieName, cookieToken, publicActor } from './auth.ts';
 import type { AuthenticatedSession, AuthRepository, Principal } from './auth.ts';
 import { apiHost, apiPort, browserOrigin } from './config.ts';
-import { ApiError, calculatePayroll, parseOccurredAt } from './domain.ts';
+import { ApiError, calculatePayroll, parseOccurredAt, payrollMonthBounds } from './domain.ts';
 import type { EventInput } from './domain.ts';
 import type { Employee } from './fixtures.ts';
 import type { HrRepository } from './hr/repository.ts';
@@ -87,10 +87,15 @@ function denied(): ApiError {
 }
 
 async function findEmployee(repository: AttendanceRepository, actor: Principal, employeeId: string): Promise<Employee> {
-  const employees = await repository.listEmployees(actor.companyId);
-  const employee = employees.find((item) => item.companyId === actor.companyId && item.id === employeeId);
-  if (!employee) throw denied();
+  const employee = await repository.findEmployee(actor.companyId, employeeId);
+  if (employee?.companyId !== actor.companyId || employee.id !== employeeId) throw denied();
   return employee;
+}
+
+function allowRoles(...roles: Principal['role'][]) {
+  return async (request: FastifyRequest) => {
+    if (!roles.includes(sessionOf(request).principal.role)) throw denied();
+  };
 }
 
 export function createApp(
@@ -113,12 +118,24 @@ export function createApp(
     },
   });
   app.decorateRequest('authSession', null);
+  const submissions = new Map<string, number>();
+  let submissionWindow = 0;
 
   async function bindSessionProof(request: FastifyRequest): Promise<void> {
-    const session = await auth.authenticate(
-      cookieToken(request.headers.cookie), true, distinctHeader(request, 'x-dawam-csrf'),
+    const session = await auth.inspectSession(
+      cookieToken(request.headers.cookie), { header: distinctHeader(request, 'x-dawam-csrf') },
     );
     requireHrContext(distinctHeader(request, 'x-dawam-hr-context'), session.principal);
+    request.authSession = session;
+  }
+
+  async function refreshProvedSession(request: FastifyRequest): Promise<void> {
+    const previous = sessionOf(request);
+    const session = await auth.refreshSession(cookieToken(request.headers.cookie));
+    requireHrContext(distinctHeader(request, 'x-dawam-hr-context'), session.principal);
+    if (previous.principal.branch.id !== session.principal.branch.id || previous.csrfToken !== session.csrfToken) {
+      throw new ApiError(409, 'SESSION_SCOPE_CHANGED', 'The signed-in account context has changed.');
+    }
     request.authSession = session;
   }
 
@@ -164,13 +181,21 @@ export function createApp(
     });
 
     api.get('/auth/me', async (request) => {
-      const session = await auth.authenticate(cookieToken(request.headers.cookie));
+      const token = cookieToken(request.headers.cookie);
+      await auth.inspectSession(token);
+      const session = await auth.refreshSession(token);
       return { actor: publicActor(session.principal), csrfToken: session.csrfToken };
     });
 
     api.post('/auth/logout', { onRequest: async (request) => requireOrigin(request) }, async (request, reply) => {
-      await auth.logout(cookieToken(request.headers.cookie), distinctHeader(request, 'x-dawam-csrf'));
-      return reply.header('Set-Cookie', cookieName + '=; Max-Age=0; ' + cookieAttributes).code(204).send();
+      const clearCookie = cookieName + '=; Max-Age=0; ' + cookieAttributes;
+      try {
+        await auth.logout(cookieToken(request.headers.cookie), distinctHeader(request, 'x-dawam-csrf'));
+      } catch (error) {
+        if (error instanceof ApiError && error.code === 'AUTH_REQUIRED') reply.header('Set-Cookie', clearCookie);
+        throw error;
+      }
+      return reply.header('Set-Cookie', clearCookie).code(204).send();
     });
 
     if (hr) api.register(async (hrApi) => {
@@ -181,6 +206,7 @@ export function createApp(
         }
         await bindSessionProof(request);
       });
+      hrApi.addHook('preHandler', refreshProvedSession);
       registerHrRoutes(hrApi, hr, (request) => sessionOf(request).principal);
     }, { prefix: '/hr' });
 
@@ -189,20 +215,24 @@ export function createApp(
         const write = request.method === 'POST';
         if (write) requireOrigin(request);
         await bindSessionProof(request);
-        if (write) requireJson(request);
       });
 
       protectedApi.get('/demo/bootstrap', async (request) => {
+        await refreshProvedSession(request);
         const { principal: actor } = sessionOf(request);
         const branch = { id: actor.branch.id, name: actor.branch.name };
         const employees = (await repository.listEmployees(actor.companyId))
-          .filter((employee) => employee.companyId === actor.companyId && employee.branchId === branch.id &&
+          .filter((employee) => employee.companyId === actor.companyId &&
+            (actor.role !== 'kiosk' || employee.branchId === branch.id) &&
             (actor.role !== 'employee' || actor.employeeId === employee.id))
           .map(({ id, displayName, companyId, branchId }) => ({ id, displayName, companyId, branchId }));
         return { actor: publicActor(actor), branch, employees };
       });
 
-      protectedApi.post<{ Body: EventInput }>('/attendance/events', { schema: { body: eventBody } }, async (request) => {
+      protectedApi.post<{ Body: EventInput }>('/attendance/events', {
+        onRequest: [allowRoles('employee', 'kiosk'), async (request) => requireJson(request)],
+        schema: { body: eventBody },
+      }, async (request, reply) => {
         const { principal: actor } = sessionOf(request);
         const input = request.body;
         if (
@@ -210,13 +240,27 @@ export function createApp(
             (actor.role === 'kiosk' && input.source === 'KIOSK'))
         ) throw denied();
 
+        parseOccurredAt(input.occurredAt);
+        const now = performance.now();
+        if (now >= submissionWindow) {
+          submissions.clear();
+          submissionWindow = now + 60_000;
+        }
+        const key = JSON.stringify([actor.companyId, actor.id]);
+        const attempts = submissions.get(key) ?? 0;
+        if (attempts >= 60) {
+          reply.header('Retry-After', String(Math.ceil((submissionWindow - now) / 1000)));
+          throw new ApiError(429, 'ATTENDANCE_RATE_LIMIT', 'Too many attendance submissions. Try again later.');
+        }
+        submissions.set(key, attempts + 1);
         const employee = await findEmployee(repository, actor, input.employeeId);
         if (actor.role === 'kiosk' && employee.branchId !== actor.branch.id) throw denied();
-        parseOccurredAt(input.occurredAt);
+        await refreshProvedSession(request);
         return repository.capture(employee, input, new Date());
       });
 
-      protectedApi.get('/attendance', async (request) => {
+      protectedApi.get('/attendance', { onRequest: allowRoles('admin', 'accountant', 'employee') }, async (request) => {
+        await refreshProvedSession(request);
         const { principal: actor } = sessionOf(request);
         if (actor.role === 'admin' || actor.role === 'accountant') {
           return { events: await repository.listEvents(actor.companyId) };
@@ -228,13 +272,18 @@ export function createApp(
       });
 
       protectedApi.get<{ Querystring: { employeeId: string; month: string } }>(
-        '/payroll/preview', { schema: { querystring: monthQuery } }, async (request) => {
+        '/payroll/preview', {
+          onRequest: allowRoles('admin', 'accountant', 'employee'),
+          schema: { querystring: monthQuery },
+        }, async (request) => {
           const { principal: actor } = sessionOf(request);
           const { employeeId, month } = request.query;
           if (!(actor.role === 'admin' || actor.role === 'accountant' ||
             (actor.role === 'employee' && actor.employeeId === employeeId))) throw denied();
           const employee = await findEmployee(repository, actor, employeeId);
-          const events = await repository.listEvents(actor.companyId, employee.id);
+          await refreshProvedSession(request);
+          const { start, end } = payrollMonthBounds(month);
+          const events = await repository.listPayrollEvents(actor.companyId, employee.id, start, end);
           return calculatePayroll(employee.id, month, employee.payPolicy, events);
         },
       );

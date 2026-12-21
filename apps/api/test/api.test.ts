@@ -1,15 +1,27 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MemoryRepository } from '../src/repository.ts';
-import { api, capture, createTestApp, headers, punch, read } from './helpers.ts';
+import { calculatePayroll, payrollMonthBounds } from '../src/domain.ts';
+import { attendanceHistoryLimit, MemoryRepository } from '../src/repository.ts';
+import { api, capture, createTestApp, headers, hrHeaders, punch, read, signIn } from './helpers.ts';
 
 test('bootstrap exposes only scoped demo fields', async (t) => {
-  const app = createTestApp();
+  const repo = new MemoryRepository();
+  const otherBranch = { ...(await repo.findEmployee('company-1', 'employee-1'))!, id: 'employee-4', branchId: 'alternate' };
+  const list = repo.listEmployees.bind(repo);
+  repo.listEmployees = async (companyId) => {
+    const found = await list(companyId);
+    return companyId === 'company-1' ? [...found, otherBranch] : found;
+  };
+  const app = createTestApp(repo);
   t.after(() => app.close());
   const admin = (await read(app, 'admin', '/demo/bootstrap')).json();
   assert.deepEqual(admin.actor, { id: 'admin', role: 'admin', companyId: 'company-1' });
   assert.equal(admin.branch.id, 'branch-1');
-  assert.deepEqual(admin.employees.map((employee: { id: string }) => employee.id), ['employee-1', 'employee-2']);
+  assert.deepEqual(admin.employees.map((employee: { id: string }) => employee.id), ['employee-1', 'employee-2', 'employee-4']);
+  assert.deepEqual((await read(app, 'accountant', '/demo/bootstrap')).json().employees, admin.employees);
+  assert.deepEqual((await read(app, 'admin-2', '/demo/bootstrap')).json().employees.map(
+    (employee: { id: string }) => employee.id,
+  ), ['employee-3']);
   assert.deepEqual(Object.keys(admin.employees[0]).sort(), ['branchId', 'companyId', 'displayName', 'id']);
   const employee = (await read(app, 'employee-2', '/demo/bootstrap')).json();
   assert.equal(employee.actor.employeeId, 'employee-2');
@@ -24,10 +36,10 @@ test('capture, reads, and payroll enforce tenant, employee, branch, role, and so
   const app = createTestApp(repo);
   t.after(() => app.close());
   const outsideBranch = { ...other, id: 'employee-4', companyId: 'company-1' };
-  const listEmployees = repo.listEmployees.bind(repo);
-  repo.listEmployees = async (companyId) => {
-    const result = await listEmployees(companyId);
-    return companyId === 'company-1' ? [...result, outsideBranch] : result;
+  const find = repo.findEmployee.bind(repo);
+  repo.findEmployee = async (companyId, employeeId) => {
+    if (companyId === 'company-1' && employeeId === outsideBranch.id) return outsideBranch;
+    return find(companyId, employeeId);
   };
 
   for (const [actor, body] of [
@@ -88,8 +100,60 @@ test('identical retries return the original event and changed payloads conflict'
   const changed = await capture(app, 'employee-1', punch({ verification: 'DEMO_PIN' }));
   assert.equal(changed.statusCode, 409);
   assert.equal(changed.json().error.code, 'EVENT_CONFLICT');
-  assert.equal((await capture(app, 'employee-2', punch({ employeeId: 'employee-2' }))).statusCode, 409);
-  assert.equal((await read(app, 'admin', '/attendance')).json().events.length, 1);
+  const otherEmployee = await capture(app, 'employee-2', punch({ employeeId: 'employee-2' }));
+  assert.equal(otherEmployee.statusCode, 200);
+  assert.notEqual(otherEmployee.json().id, first.json().id);
+  assert.equal((await read(app, 'admin', '/attendance')).json().events.length, 2);
+});
+
+test('attendance submission limit follows the actor across sessions and isolates other actors', async (t) => {
+  const app = createTestApp();
+  t.after(() => app.close());
+  const input = punch();
+  const first = await capture(app, 'employee-1', input);
+  assert.equal(first.statusCode, 200);
+  for (let attempt = 1; attempt < 60; attempt++) {
+    assert.deepEqual((await capture(app, 'employee-1', input)).json(), first.json());
+  }
+  const newSession = await headers(app, 'employee-1');
+  const throttled = await app.inject({
+    method: 'POST', url: api + '/attendance/events',
+    headers: hrHeaders(await signIn(app, 'employee-1', newSession.cookie)), payload: input,
+  });
+  assert.equal(throttled.statusCode, 429);
+  assert.equal(throttled.json().error.code, 'ATTENDANCE_RATE_LIMIT');
+  assert.match(String(throttled.headers['retry-after']), /^[1-9]\d*$/);
+  assert.equal((await capture(app, 'employee-2', punch({ employeeId: 'employee-2' }))).statusCode, 200);
+});
+
+test('bounded attendance history keeps the newest events and payroll keeps month-boundary context', async () => {
+  const repository = new MemoryRepository();
+  const employee = (await repository.findEmployee('company-1', 'employee-2'))!;
+  const inputs = [
+    ['2026-10-31T20:00:00Z', 'IN'], ['2026-11-01T01:00:00Z', 'OUT'],
+    ['2026-11-30T22:00:00Z', 'IN'], ['2026-12-01T03:00:00Z', 'OUT'],
+  ] as const;
+  const events = [];
+  for (const [occurredAt, kind] of inputs) {
+    events.push(await repository.capture(employee, punch({
+      employeeId: employee.id, clientEventId: occurredAt, occurredAt, kind,
+    }), new Date(occurredAt)));
+  }
+  for (let index = 0; index < attendanceHistoryLimit; index++) {
+    const time = new Date(Date.UTC(2027, 0, 1, 0, index));
+    await repository.capture(employee, punch({
+      employeeId: employee.id, clientEventId: 'later-' + index, occurredAt: time.toISOString(),
+    }), time);
+  }
+  const recent = await repository.listEvents(employee.companyId, employee.id);
+  assert.equal(recent.length, attendanceHistoryLimit);
+  assert.equal(recent[0]!.clientEventId, 'later-0');
+  assert.equal(recent.at(-1)!.clientEventId, 'later-' + (attendanceHistoryLimit - 1));
+  const month = '2026-11';
+  const { start, end } = payrollMonthBounds(month);
+  const selected = await repository.listPayrollEvents(employee.companyId, employee.id, start, end);
+  assert.deepEqual(calculatePayroll(employee.id, month, employee.payPolicy, selected),
+    calculatePayroll(employee.id, month, employee.payPolicy, events));
 });
 
 test('input validation rejects malformed requests, timestamps, and payroll months', async (t) => {
