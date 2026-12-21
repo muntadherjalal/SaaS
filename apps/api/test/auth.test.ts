@@ -10,20 +10,26 @@ import { hashPassword, verifyPassword } from '../src/password.ts';
 import { createDemoPool } from '../src/postgres.ts';
 import { MemoryRepository } from '../src/repository.ts';
 import { MemoryAuthRepository, testPassword } from './auth-memory.ts';
-import { api, attemptLogin, createTestApp, host, origin, punch, signIn } from './helpers.ts';
+import { api, attemptLogin, createTestApp, host, hrHeaders, origin, punch, signIn } from './helpers.ts';
 
 const loginUrl = api + '/auth/login';
 const meUrl = api + '/auth/me';
 const logoutUrl = api + '/auth/logout';
 const eventsUrl = api + '/attendance/events';
 const thirtyMinutes = 30 * 60_000;
+const legacyRoutes = [
+  { method: 'GET', url: api + '/demo/bootstrap' },
+  { method: 'GET', url: api + '/attendance' },
+  { method: 'GET', url: api + '/payroll/preview?employeeId=employee-1&month=2026-12' },
+  { method: 'POST', url: eventsUrl, payload: punch() },
+] as const;
 
 test('login issues a fresh host-only cookie, /me returns the same actor and CSRF, logout revokes it', async (t) => {
   const app = createTestApp();
   t.after(() => app.close());
   const loggedIn = await attemptLogin(app, ' EMPLOYEE-3 ');
   assert.equal(loggedIn.statusCode, 200);
-  assert.match(String(loggedIn.headers['set-cookie']), /^dawam_session=[A-Za-z0-9_-]{43}; Max-Age=28800; HttpOnly; SameSite=Strict; Path=\/$/);
+  assert.match(String(loggedIn.headers['set-cookie']), /^dawam_v4_session=[A-Za-z0-9_-]{43}; Max-Age=28800; HttpOnly; SameSite=Strict; Path=\/$/);
   assert.equal(loggedIn.headers['cache-control'], 'no-store');
   assert.equal(loggedIn.headers['access-control-allow-credentials'], undefined);
   assert.equal(loggedIn.headers['access-control-allow-origin'], undefined);
@@ -49,7 +55,7 @@ test('login issues a fresh host-only cookie, /me returns the same actor and CSRF
     headers: { host, origin, cookie: replacement.cookie, 'x-dawam-csrf': replacement.csrf },
   });
   assert.equal(logout.statusCode, 204);
-  assert.equal(logout.headers['set-cookie'], 'dawam_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/');
+  assert.equal(logout.headers['set-cookie'], 'dawam_v4_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/');
   assert.equal(logout.headers['cache-control'], 'no-store');
   assert.equal((await app.inject({ url: meUrl, headers: { host, cookie: replacement.cookie } })).statusCode, 401);
   assert.equal((await app.inject({ url: meUrl, headers: { host, cookie: independent.cookie } })).statusCode, 200);
@@ -59,7 +65,9 @@ test('public health stays loopback-only and protected endpoints fail closed with
   const app = createTestApp();
   t.after(() => app.close());
   assert.deepEqual((await app.inject({ url: '/health', headers: { host } })).json(), { status: 'ok' });
-  assert.equal((await app.inject({ url: '/health', headers: { host: '127.0.0.1:5174' } })).statusCode, 200);
+  assert.equal((await app.inject({ url: '/health', headers: { host: new URL(origin).host } })).statusCode, 200);
+  assert.equal((await app.inject({ url: '/health', headers: { host: '127.0.0.1:3002' } })).statusCode, 403);
+  assert.equal((await app.inject({ url: '/health', headers: { host: '127.0.0.1:5174' } })).statusCode, 403);
   assert.equal((await app.inject({ url: '/health', headers: { host: 'unapproved.invalid' } })).statusCode, 403);
   const { cookie } = await signIn(app, 'employee-1');
   const routes = [
@@ -68,8 +76,8 @@ test('public health stays loopback-only and protected endpoints fail closed with
     ['POST', eventsUrl], ['POST', logoutUrl],
   ] as const;
   for (const [method, url] of routes) {
-    for (const candidate of [undefined, 'dawam_session=malformed', cookie + '; ' + cookie,
-      'dawam_session=' + randomBytes(32).toString('base64url')]) {
+    for (const candidate of [undefined, 'dawam_v4_session=malformed', cookie + '; ' + cookie,
+      'dawam_v4_session=' + randomBytes(32).toString('base64url'), cookie.replace(/^dawam_v4_session=/, 'dawam_session=')]) {
       const response = await app.inject({
         method, url,
         headers: { host, origin, 'x-dawam-demo-actor': 'admin', ...(candidate ? { cookie: candidate } : {}) },
@@ -87,10 +95,10 @@ test('writes require exact Origin, JSON where applicable, and a session-bound CS
   t.after(() => app.close());
   const first = await signIn(app, 'employee-1');
   const second = await signIn(app, 'employee-2');
-  const validHeaders = { host, cookie: first.cookie, 'x-dawam-csrf': first.csrf };
+  const { origin: _validOrigin, ...validHeaders } = hrHeaders(first);
   for (const url of [loginUrl, logoutUrl, eventsUrl]) {
     const payload = url === loginUrl ? { username: 'employee-1', password: testPassword } : url === eventsUrl ? punch() : undefined;
-    for (const supplied of [undefined, 'null', 'http://localhost:5174', 'http://127.0.0.1:5175', origin + '/', origin + ', ' + origin]) {
+    for (const supplied of [undefined, 'null', 'http://localhost:5175', 'http://127.0.0.1:5174', origin + '/', origin + ', ' + origin]) {
       const response = await app.inject({
         method: 'POST', url, headers: { ...validHeaders, ...(supplied ? { origin: supplied } : {}) },
         ...(payload ? { payload } : {}),
@@ -118,8 +126,123 @@ test('writes require exact Origin, JSON where applicable, and a session-bound CS
     });
     assert.equal(response.statusCode, 415);
   }
-  const result = await app.inject({ url: api + '/attendance', headers: { host, cookie: first.cookie } });
+  const result = await app.inject({ url: api + '/attendance', headers: validHeaders });
   assert.deepEqual(result.json(), { events: [] });
+});
+
+test('each legacy route requires distinct current CSRF and canonical context before repository access', async (t) => {
+  const accounts = new MemoryAuthRepository();
+  const attendance = new MemoryRepository();
+  const auth = new AuthService(accounts);
+  const app = createApp(attendance, accounts, { auth });
+  t.after(() => app.close());
+  const authenticate = t.mock.method(auth, 'authenticate');
+  const touch = t.mock.method(accounts, 'touchSession');
+  const employees = t.mock.method(attendance, 'listEmployees');
+  const events = t.mock.method(attendance, 'listEvents');
+  const writes = t.mock.method(attendance, 'capture');
+  const first = hrHeaders(await signIn(app, 'employee-1'));
+  const other = hrHeaders(await signIn(app, 'employee-3'));
+  const { 'x-dawam-csrf': csrf, 'x-dawam-hr-context': context, ...base } = first;
+
+  for (const route of legacyRoutes) {
+    const reject = async (headers: Record<string, string | string[]>, status: number, code: string) => {
+      const previous = authenticate.mock.callCount();
+      const response = await app.inject({ ...route, headers });
+      assert.equal(response.statusCode, status, route.url);
+      assert.equal(response.json().error.code, code, route.url);
+      assert.equal(response.headers['cache-control'], 'no-store');
+      assert.equal(authenticate.mock.callCount() - previous, 1, route.url);
+    };
+    const previousTouches = touch.mock.callCount();
+    await reject({ ...base, 'x-dawam-hr-context': context }, 403, 'CSRF_INVALID');
+    for (const proof of [[csrf, csrf], 'invalid', other['x-dawam-csrf']]) {
+      await reject({ ...base, 'x-dawam-csrf': proof, 'x-dawam-hr-context': context }, 403, 'CSRF_INVALID');
+    }
+    assert.equal(touch.mock.callCount(), previousTouches, route.url);
+    await reject({ ...base, 'x-dawam-csrf': csrf }, 400, 'INVALID_REQUEST');
+    for (const value of [[context, context], '[]', '["%65mployee-1","company-1","employee","employee-1"]']) {
+      await reject({ ...base, 'x-dawam-csrf': csrf, 'x-dawam-hr-context': value }, 400, 'INVALID_REQUEST');
+    }
+    await reject({ ...first, 'x-dawam-hr-context': other['x-dawam-hr-context'] }, 409, 'SESSION_SCOPE_CHANGED');
+  }
+  assert.equal(employees.mock.callCount(), 0);
+  assert.equal(events.mock.callCount(), 0);
+  assert.equal(writes.mock.callCount(), 0);
+});
+
+test('A-to-B-to-A cookie replacement rejects stale tab proof on every legacy route and preserves replay', async (t) => {
+  const attendance = new MemoryRepository();
+  const app = createTestApp(attendance);
+  t.after(() => app.close());
+  const writes = t.mock.method(attendance, 'capture');
+  const firstA = hrHeaders(await signIn(app, 'employee-1'));
+  const b = hrHeaders(await signIn(app, 'employee-3', firstA.cookie));
+  for (const route of legacyRoutes) {
+    for (const [headers, status, code] of [
+      [firstA, 401, 'AUTH_REQUIRED'],
+      [{ ...firstA, cookie: b.cookie }, 403, 'CSRF_INVALID'],
+      [{ ...b, 'x-dawam-hr-context': firstA['x-dawam-hr-context'] }, 409, 'SESSION_SCOPE_CHANGED'],
+    ] as const) {
+      const response = await app.inject({ ...route, headers });
+      assert.equal(response.statusCode, status, route.url);
+      assert.equal(response.json().error.code, code, route.url);
+    }
+  }
+  const restoredA = hrHeaders(await signIn(app, 'employee-1', b.cookie));
+  for (const route of legacyRoutes) {
+    for (const [headers, status, code] of [
+      [firstA, 401, 'AUTH_REQUIRED'],
+      [b, 401, 'AUTH_REQUIRED'],
+      [{ ...firstA, cookie: restoredA.cookie }, 403, 'CSRF_INVALID'],
+      [{ ...b, cookie: restoredA.cookie }, 403, 'CSRF_INVALID'],
+      [{ ...restoredA, 'x-dawam-hr-context': b['x-dawam-hr-context'] }, 409, 'SESSION_SCOPE_CHANGED'],
+    ] as const) {
+      const response = await app.inject({ ...route, headers });
+      assert.equal(response.statusCode, status, route.url);
+      assert.equal(response.json().error.code, code, route.url);
+    }
+  }
+  assert.equal(writes.mock.callCount(), 0);
+  assert.deepEqual(await attendance.listEvents('company-1'), []);
+  assert.deepEqual(await attendance.listEvents('company-2'), []);
+  for (const route of legacyRoutes) {
+    assert.equal((await app.inject({ ...route, headers: restoredA })).statusCode, 200, route.url);
+  }
+  const accepted = await attendance.listEvents('company-1');
+  assert.equal(accepted.length, 1);
+  const retry = await app.inject({ method: 'POST', url: eventsUrl, payload: punch(), headers: restoredA });
+  assert.equal(retry.statusCode, 200);
+  assert.deepEqual(retry.json(), accepted[0]);
+  assert.deepEqual(await attendance.listEvents('company-1'), accepted);
+  assert.deepEqual(await attendance.listEvents('company-2'), []);
+});
+
+test('legacy proof binds the principal returned by authentication and retains role denials', async (t) => {
+  const accounts = new MemoryAuthRepository();
+  const attendance = new MemoryRepository();
+  const app = createApp(attendance, accounts);
+  t.after(() => app.close());
+  const writes = t.mock.method(attendance, 'capture');
+  const admin = hrHeaders(await signIn(app, 'admin'));
+  const kiosk = hrHeaders(await signIn(app, 'kiosk'));
+  const employee = hrHeaders(await signIn(app, 'employee-2'));
+  for (const [route, headers] of [[legacyRoutes[3], admin], [legacyRoutes[1], kiosk], [legacyRoutes[2], employee]] as const) {
+    const response = await app.inject({ ...route, headers });
+    assert.equal(response.statusCode, 403);
+    assert.equal(response.json().error.code, 'FORBIDDEN');
+  }
+  const originalTouch = accounts.touchSession.bind(accounts);
+  t.mock.method(accounts, 'touchSession', async (digest: Buffer) => {
+    const session = await originalTouch(digest);
+    return session && { ...session, principal: { ...session.principal, role: 'accountant' as const } };
+  });
+  for (const route of legacyRoutes) {
+    const response = await app.inject({ ...route, headers: admin });
+    assert.equal(response.statusCode, 409, route.url);
+    assert.equal(response.json().error.code, 'SESSION_SCOPE_CHANGED');
+  }
+  assert.equal(writes.mock.callCount(), 0);
 });
 
 test('unknown, wrong-password and disabled accounts have a generic failure with equivalent verification work', async (t) => {
@@ -130,7 +253,7 @@ test('unknown, wrong-password and disabled accounts have a generic failure with 
     calls.push(verifier.salt);
     return verifyPassword(password, verifier);
   });
-  const app = createApp(new MemoryRepository(), repository, auth);
+  const app = createApp(new MemoryRepository(), repository, { auth });
   t.after(() => app.close());
 
   const wrong = await attemptLogin(app, 'employee-1', 'wrong-synthetic-input');
@@ -186,7 +309,7 @@ test('malformed persisted principals never reach attendance or payroll repositor
   attendance.listEvents = async () => { calls++; return []; };
   const app = createApp(attendance, auth);
   t.after(() => app.close());
-  const { cookie, csrf } = await signIn(app, 'employee-1');
+  const headers = hrHeaders(await signIn(app, 'employee-1'));
   const original = auth.findSession.bind(auth);
   for (const alteration of [
     { role: 'unsupported' }, { employeeId: null }, { employeeId: undefined }, { employeeId: 'employee-2' },
@@ -200,10 +323,10 @@ test('malformed persisted principals never reach attendance or payroll repositor
     };
     const paths = [api + '/attendance', api + '/payroll/preview?month=2026-12&employeeId=employee-1', api + '/demo/bootstrap'];
     for (const url of paths) {
-      assert.equal((await app.inject({ url, headers: { host, cookie } })).statusCode, 401);
+      assert.equal((await app.inject({ url, headers })).statusCode, 401);
     }
     assert.equal((await app.inject({
-      method: 'POST', url: eventsUrl, headers: { host, cookie, origin, 'x-dawam-csrf': csrf }, payload: punch(),
+      method: 'POST', url: eventsUrl, headers, payload: punch(),
     })).statusCode, 401);
   }
   assert.equal(calls, 0);
@@ -213,7 +336,7 @@ test('username rate limit normalizes input, resets on success and expires withou
   let now = 0;
   const repository = new MemoryAuthRepository();
   const auth = new AuthService(repository, new LoginLimits(() => now), async (password) => password === testPassword);
-  const app = createApp(new MemoryRepository(), repository, auth);
+  const app = createApp(new MemoryRepository(), repository, { auth });
   t.after(() => app.close());
   for (let attempt = 0; attempt < 4; attempt++) {
     assert.equal((await attemptLogin(app, '  EMPLOYEE-1 ', 'wrong')).statusCode, 401);
@@ -233,7 +356,7 @@ test('username rate limit normalizes input, resets on success and expires withou
 test('login IP budget ignores forwarding headers and limits admitted attempts', async (t) => {
   const repository = new MemoryAuthRepository();
   const auth = new AuthService(repository, new LoginLimits(), async () => false);
-  const app = createApp(new MemoryRepository(), repository, auth);
+  const app = createApp(new MemoryRepository(), repository, { auth });
   t.after(() => app.close());
   for (let attempt = 0; attempt <= 30; attempt++) {
     const response = await app.inject({
@@ -285,7 +408,7 @@ test('KDF admission rejects a third login immediately and releases capacity even
       active--;
     }
   });
-  const app = createApp(new MemoryRepository(), repo, auth);
+  const app = createApp(new MemoryRepository(), repo, { auth });
   t.after(() => app.close());
   const first = attemptLogin(app, 'employee-1');
   const second = attemptLogin(app, 'employee-2');
@@ -301,16 +424,20 @@ test('KDF admission rejects a third login immediately and releases capacity even
   assert.equal(calls, 3);
 });
 
-test('startup configuration rejects V1 and production modes and sanitizes invalid database URLs', () => {
+test('startup configuration rejects legacy and production settings and sanitizes invalid database URLs', async () => {
   assert.throws(() => assertAuthRuntime({}), /DAWAM_DEMO/);
   assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', NODE_ENV: 'production' }), /non-production/);
   assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', DAWAM_STORAGE: 'memory' }), /PostgreSQL/);
   assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', PORT: '3001' }), /fixed loopback/);
+  assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', PORT: '3002' }), /fixed loopback/);
+  assert.throws(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', DAWAM_WEB_ORIGIN: 'http://127.0.0.1:5174' }), /fixed loopback/);
   assert.doesNotThrow(() => assertAuthRuntime({ DAWAM_DEMO: 'synthetic', DAWAM_STORAGE: 'postgres' }));
   const invalid = [
     'invalid-synthetic-secret', 'postgresql://user:synthetic-secret@localhost/dawam_demo',
-    'postgresql://user:synthetic-secret@unapproved.invalid/dawam_demo_auth',
-    'postgresql://user:synthetic-secret@localhost/dawam_demo_auth?host=unapproved.invalid',
+    'postgresql://user:synthetic-secret@localhost/dawam_demo_auth',
+    'postgresql://user:synthetic-secret@localhost/dawam_demo_test_auth',
+    'postgresql://user:synthetic-secret@unapproved.invalid/dawam_demo_v4',
+    'postgresql://user:synthetic-secret@localhost/dawam_demo_v4?host=unapproved.invalid',
     'postgresql://user:synthetic-secret@localhost/dawam_demo_test',
   ];
   for (const url of invalid) {
@@ -319,6 +446,12 @@ test('startup configuration rejects V1 and production modes and sanitizes invali
         error.message.includes('loopback PostgreSQL') && !error.message.includes('synthetic-secret'));
     }
   }
+  const loopback = 'postgresql://user:synthetic-secret@localhost/';
+  const runtime = loopback + 'dawam_demo_v4';
+  const disposable = loopback + 'dawam_demo_test_v4_A1';
+  assert.throws(() => createDemoPool(runtime, true), /approved dedicated loopback/);
+  assert.throws(() => createDemoPool(disposable), /approved dedicated loopback/);
+  await Promise.all([createDemoPool(runtime).end(), createDemoPool(disposable, true).end()]);
 
   for (const script of ['main', 'migrate', 'auth-seed']) {
     const args = ['--experimental-strip-types', 'src/' + script + '.ts'];

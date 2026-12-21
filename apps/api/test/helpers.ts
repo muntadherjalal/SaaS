@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import type { FastifyInstance } from 'fastify';
 import { createApp } from '../src/app.ts';
-import { browserOrigin } from '../src/config.ts';
+import { apiHost, apiPort, browserOrigin } from '../src/config.ts';
 import type { EventInput } from '../src/domain.ts';
+import type { Actor } from '../src/fixtures.ts';
 import { MemoryRepository } from '../src/repository.ts';
 import { MemoryAuthRepository, testPassword } from './auth-memory.ts';
 
 export const api = '/api/v1';
-export const host = '127.0.0.1:3002';
+export const host = `${apiHost}:${apiPort}`;
 export const origin = browserOrigin;
 
 export function createTestApp(repository = new MemoryRepository()) {
@@ -27,8 +28,18 @@ export async function signIn(app: FastifyInstance, actor: string, previous?: str
   const setCookie = response.headers['set-cookie'];
   assert.equal(typeof setCookie, 'string');
   const cookie = String(setCookie).split(';', 1)[0]!;
-  const csrf = response.json<{ csrfToken: string }>().csrfToken;
-  return { cookie, csrf };
+  const { actor: principal, csrfToken: csrf } = response.json<{ actor: Actor; csrfToken: string }>();
+  return { cookie, csrf, actor: principal };
+}
+
+export function hrHeaders(session: Awaited<ReturnType<typeof signIn>>) {
+  const { id, companyId, role, employeeId } = session.actor;
+  return {
+    host, origin, cookie: session.cookie, 'x-dawam-csrf': session.csrf,
+    'x-dawam-hr-context': JSON.stringify([
+      encodeURIComponent(id), encodeURIComponent(companyId), role, employeeId == null ? null : encodeURIComponent(employeeId),
+    ]),
+  };
 }
 
 const sessions = new WeakMap<FastifyInstance, Map<string, ReturnType<typeof signIn>>>();
@@ -44,8 +55,7 @@ export async function headers(app: FastifyInstance, actor: string) {
     login = signIn(app, actor);
     clients.set(actor, login);
   }
-  const session = await login;
-  return { host, origin, cookie: session.cookie, 'x-dawam-csrf': session.csrf };
+  return hrHeaders(await login);
 }
 
 export function punch(overrides: Partial<EventInput> = {}): EventInput {
